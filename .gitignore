@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+
+# Build output
+out/
+dist/
+release/
+*.asar
+
+# Native module build artifacts
+build/
+prebuilds/
+
+# The league database lives in the OS user-data dir, never in the project —
+# but ignore any stray copy so a real league never lands in version control.
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+
+# Logs & caches
+*.log
+.vite/
+.cache/
+
+# Editor / OS cruft
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+
+# Environment
+.env
+.env.local
