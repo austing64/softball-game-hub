@@ -1,4 +1,12 @@
-import type { BattingStats, FieldingStats, OutcomeKind, PitchingStats, TeamRecord } from '../../shared/types'
+import type {
+  BattingStats,
+  FieldingStats,
+  OutcomeKind,
+  PitchingStats,
+  PlayerStatLines,
+  StatPhase,
+  TeamRecord
+} from '../../shared/types'
 import { creditPlay } from '../../shared/engine/outcomes'
 import { REGULATION_INNINGS } from '../../shared/engine/state'
 import { getDb } from '../db'
@@ -8,9 +16,14 @@ import { getDb } from '../db'
  * to games with status='final'. Nothing is stored or incremented, so finalizing a game
  * updates every stat below by construction — there are no totals that can drift.
  *
- * Pass a seasonId to scope to one season, or null for career totals across every season.
+ * Pass a seasonId to scope to one season, or null for career totals across every season, and a
+ * phase to count only regular-season or only playoff games.
  */
 export type Scope = number | null
+
+/** SQL for "this row's round_type belongs to @phase". */
+const inPhase = (column: string): string =>
+  `(@phase = 'all' OR (@phase = 'regular') = (${column} = 'regular'))`
 
 function div(numerator: number, denominator: number): number {
   return denominator > 0 ? numerator / denominator : 0
@@ -49,7 +62,7 @@ interface BattingRow {
   r: number
 }
 
-export function battingStats(seasonId: Scope = null): BattingStats[] {
+export function battingStats(seasonId: Scope = null, phase: StatPhase = 'all'): BattingStats[] {
   const rows = getDb()
     .prepare(
       `SELECT
@@ -74,14 +87,14 @@ export function battingStats(seasonId: Scope = null): BattingStats[] {
        LEFT JOIN (
          SELECT player_id, SUM(r) AS r
          FROM v_runs
-         WHERE (@season IS NULL OR season_id = @season)
+         WHERE (@season IS NULL OR season_id = @season) AND ${inPhase('round_type')}
          GROUP BY player_id
        ) r ON r.player_id = b.player_id
-       WHERE (@season IS NULL OR b.season_id = @season)
+       WHERE (@season IS NULL OR b.season_id = @season) AND ${inPhase('b.round_type')}
        GROUP BY b.player_id
        ORDER BY p.name`
     )
-    .all({ season: seasonId }) as BattingRow[]
+    .all({ season: seasonId, phase }) as BattingRow[]
 
   return rows.map((row) => {
     const avg = div(row.h, row.ab)
@@ -103,6 +116,8 @@ export function battingStats(seasonId: Scope = null): BattingStats[] {
       rbi: row.rbi,
       bb: row.bb,
       k: row.k,
+      sf: row.sf,
+      tb: row.tb,
       avg: round(avg, 3),
       obp: round(obp, 3),
       slg: round(slg, 3),
@@ -127,7 +142,66 @@ interface PitchingRow {
   hr: number
 }
 
-export function pitchingStats(seasonId: Scope = null): PitchingStats[] {
+/**
+ * Each pitcher's decisions and complete games. A side's pitcher of record is whoever recorded
+ * the most outs for it (the first to pitch, on a tie); the winning side's takes the win, the
+ * losing side's the loss.
+ */
+function decisions(
+  seasonId: Scope,
+  phase: StatPhase
+): Map<number, { w: number; l: number; cg: number; sho: number }> {
+  const rows = getDb()
+    .prepare(
+      `SELECT ab.game_id, ab.pitcher_id,
+              CASE WHEN ab.batting_team_id = ab.home_team_id THEN 'away' ELSE 'home' END AS side,
+              SUM(ab.outs_recorded) AS outs, SUM(ab.runs_scored) AS runs, MIN(ab.seq) AS first,
+              g.home_score, g.away_score
+       FROM v_final_ab ab
+       JOIN games g ON g.id = ab.game_id
+       WHERE ab.pitcher_id IS NOT NULL
+         AND (@season IS NULL OR ab.season_id = @season) AND ${inPhase('ab.round_type')}
+       GROUP BY ab.game_id, ab.pitcher_id, side`
+    )
+    .all({ season: seasonId, phase }) as {
+    game_id: number
+    pitcher_id: number
+    side: 'home' | 'away'
+    outs: number
+    runs: number
+    first: number
+    home_score: number
+    away_score: number
+  }[]
+
+  const sides = new Map<string, typeof rows>()
+  for (const r of rows) {
+    const key = `${r.game_id}:${r.side}`
+    sides.set(key, [...(sides.get(key) ?? []), r])
+  }
+
+  const out = new Map<number, { w: number; l: number; cg: number; sho: number }>()
+  const bump = (id: number, k: 'w' | 'l' | 'cg' | 'sho'): void => {
+    if (!out.has(id)) out.set(id, { w: 0, l: 0, cg: 0, sho: 0 })
+    out.get(id)![k]++
+  }
+  for (const pitchers of sides.values()) {
+    const { side, home_score, away_score } = pitchers[0]
+    const ofRecord = [...pitchers].sort((a, b) => b.outs - a.outs || a.first - b.first)[0]
+    const mine = side === 'home' ? home_score : away_score
+    const theirs = side === 'home' ? away_score : home_score
+    if (mine > theirs) bump(ofRecord.pitcher_id, 'w')
+    if (mine < theirs) bump(ofRecord.pitcher_id, 'l')
+    if (pitchers.length === 1) {
+      bump(ofRecord.pitcher_id, 'cg')
+      if (theirs === 0) bump(ofRecord.pitcher_id, 'sho')
+    }
+  }
+  return out
+}
+
+export function pitchingStats(seasonId: Scope = null, phase: StatPhase = 'all'): PitchingStats[] {
+  const decided = decisions(seasonId, phase)
   const rows = getDb()
     .prepare(
       `SELECT
@@ -142,11 +216,11 @@ export function pitchingStats(seasonId: Scope = null): PitchingStats[] {
          SUM(t.hr)    AS hr
        FROM v_pitching t
        JOIN players p ON p.id = t.player_id
-       WHERE (@season IS NULL OR t.season_id = @season)
+       WHERE (@season IS NULL OR t.season_id = @season) AND ${inPhase('t.round_type')}
        GROUP BY t.player_id
        ORDER BY p.name`
     )
-    .all({ season: seasonId }) as PitchingRow[]
+    .all({ season: seasonId, phase }) as PitchingRow[]
 
   return rows.map((row) => {
     const ip = row.outs / 3
@@ -165,7 +239,8 @@ export function pitchingStats(seasonId: Scope = null): PitchingStats[] {
       bb: row.bb,
       hr: row.hr,
       era: round(era, 2),
-      whip: round(div(row.h + row.bb, ip), 2)
+      whip: round(div(row.h + row.bb, ip), 2),
+      ...(decided.get(row.player_id) ?? { w: 0, l: 0, cg: 0, sho: 0 })
     }
   })
 }
@@ -187,16 +262,16 @@ interface FieldingPlayRow {
  * playing shortstop for that team in that game gets the credit. Putouts on strikeouts are
  * not counted — the catcher's are conventional, and the ball is never actually fielded.
  */
-export function fieldingStats(seasonId: Scope = null): FieldingStats[] {
+export function fieldingStats(seasonId: Scope = null, phase: StatPhase = 'all'): FieldingStats[] {
   const db = getDb()
 
   const plays = db
     .prepare(
       `SELECT game_id, season_id, outcome, fielders, defense_team_id
        FROM v_fielding_plays
-       WHERE (@season IS NULL OR season_id = @season)`
+       WHERE (@season IS NULL OR season_id = @season) AND ${inPhase('round_type')}`
     )
-    .all({ season: seasonId }) as FieldingPlayRow[]
+    .all({ season: seasonId, phase }) as FieldingPlayRow[]
 
   // Who was standing at each position, for every team in every finalized game.
   const lineupRows = db
@@ -205,9 +280,9 @@ export function fieldingStats(seasonId: Scope = null): FieldingStats[] {
        FROM game_lineups gl
        JOIN games g   ON g.id = gl.game_id
        JOIN players p ON p.id = gl.player_id
-       WHERE g.status = 'final' AND (@season IS NULL OR g.season_id = @season)`
+       WHERE g.status = 'final' AND (@season IS NULL OR g.season_id = @season) AND ${inPhase('g.round_type')}`
     )
-    .all({ season: seasonId }) as {
+    .all({ season: seasonId, phase }) as {
     game_id: number
     team_id: number
     position: number
@@ -273,6 +348,15 @@ export function fieldingStats(seasonId: Scope = null): FieldingStats[] {
 // Franchise history
 // ---------------------------------------------------------------------------
 
+/** One player's lines for a scope (a season, or null for career). Null where they have none. */
+export function playerStats(playerId: number, seasonId: Scope, phase: StatPhase = 'all'): PlayerStatLines {
+  return {
+    batting: battingStats(seasonId, phase).find((r) => r.player_id === playerId) ?? null,
+    pitching: pitchingStats(seasonId, phase).find((r) => r.player_id === playerId) ?? null,
+    fielding: fieldingStats(seasonId, phase).find((r) => r.player_id === playerId) ?? null
+  }
+}
+
 /** All-time team records across every season, plus championships won. */
 export function teamRecords(): TeamRecord[] {
   return getDb()
@@ -292,6 +376,9 @@ export function teamRecords(): TeamRecord[] {
        SELECT
          tm.id                                           AS team_id,
          tm.name                                         AS team_name,
+         tm.color                                        AS color,
+         tm.element                                      AS element,
+         tm.pokemon                                      AS pokemon,
          COALESCE(SUM(CASE WHEN r.rs > r.ra THEN 1 ELSE 0 END), 0) AS w,
          COALESCE(SUM(CASE WHEN r.rs < r.ra THEN 1 ELSE 0 END), 0) AS l,
          COALESCE(SUM(CASE WHEN r.rs = r.ra THEN 1 ELSE 0 END), 0) AS t,

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 
 export function Card({
   children,
@@ -46,7 +46,8 @@ export function Button({
   variant = 'ghost',
   disabled,
   type = 'button',
-  className = ''
+  className = '',
+  title
 }: {
   children: ReactNode
   onClick?: () => void
@@ -54,10 +55,12 @@ export function Button({
   disabled?: boolean
   type?: 'button' | 'submit'
   className?: string
+  title?: string
 }): JSX.Element {
   return (
     <button
       type={type}
+      title={title}
       onClick={onClick}
       disabled={disabled}
       className={`rounded border px-3 py-1.5 text-sm font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${VARIANTS[variant]} ${className}`}
@@ -190,5 +193,70 @@ export function Td({
     <td className={`px-3 py-2 ${align === 'right' ? 'text-right font-score' : ''} ${className}`}>
       {children}
     </td>
+  )
+}
+
+interface ConfirmRequest {
+  message: string
+  confirmLabel: string
+  resolve: (ok: boolean) => void
+}
+
+let showConfirm: ((request: ConfirmRequest) => void) | null = null
+
+/**
+ * Ask before something that can't be undone. An in-app stand-in for window.confirm: in Electron
+ * on Windows a native confirm leaves every text box unclickable until the window loses focus.
+ */
+export function confirmAction(message: string, confirmLabel = 'Delete'): Promise<boolean> {
+  return new Promise((resolve) => {
+    if (showConfirm) showConfirm({ message, confirmLabel, resolve })
+    else resolve(window.confirm(message))
+  })
+}
+
+/** Where confirmAction's question appears. Mounted once, at the root of the app. */
+export function ConfirmHost(): JSX.Element | null {
+  const [request, setRequest] = useState<ConfirmRequest | null>(null)
+
+  useEffect(() => {
+    showConfirm = setRequest
+    return () => {
+      showConfirm = null
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!request) return
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') answer(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  })
+
+  if (!request) return null
+  function answer(ok: boolean): void {
+    request?.resolve(ok)
+    setRequest(null)
+  }
+
+  return (
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/70 p-4"
+      onClick={() => answer(false)}
+    >
+      <Card className="w-full max-w-sm space-y-4 p-5">
+        <div onClick={(e) => e.stopPropagation()} className="space-y-4">
+          <p className="text-sm">{request.message}</p>
+          <div className="flex justify-end gap-2">
+            <Button onClick={() => answer(false)}>Cancel</Button>
+            <Button variant="danger" onClick={() => answer(true)}>
+              {request.confirmLabel}
+            </Button>
+          </div>
+        </div>
+      </Card>
+    </div>
   )
 }

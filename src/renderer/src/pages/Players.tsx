@@ -1,14 +1,19 @@
 import { useState } from 'react'
-import type { Gender, NewPlayer, Player } from '@shared/types'
+import PlayerLink from '../components/PlayerLink'
+import type { Gender, League, NewPlayer, Player, PoolSummary, Team } from '@shared/types'
 import {
   ATTRIBUTES,
   RATING_AVG,
   RATING_MAX,
   RATING_MIN,
   averageRating,
+  isStar,
   ratingTier
 } from '@shared/engine/ratings'
 import { ARCHETYPES, classify, type ArchetypeKey } from '@shared/engine/generate'
+import Sprite, { PlayerBadge } from '../components/Sprite'
+import TeamLogo from '../components/TeamLogo'
+import LeagueBadge from '../components/LeagueBadge'
 import { Banner, Button, Card, Empty, Input, Loading, PageHeader, Select } from '../components/ui'
 import { useAction, useApi } from '../lib/useApi'
 
@@ -262,19 +267,100 @@ function PlayerForm({
   )
 }
 
+/**
+ * The pre-season sort: where the major/minor cutoff sits, how wide the scouting noise is, and how
+ * the player base currently splits. Sorting again re-rolls the noise against today's ratings.
+ */
+function PoolPanel({
+  pools,
+  onSort,
+  busy
+}: {
+  pools: PoolSummary
+  onSort: () => void
+  busy: boolean
+}): JSX.Element {
+  const pct = Math.round(pools.variance * 100)
+  return (
+    <Card className="mb-4 flex flex-wrap items-center gap-x-6 gap-y-2 p-4 text-sm">
+      <div>
+        <p className="text-xs uppercase tracking-widest text-chalk/40">League pools</p>
+        <p className="mt-1">
+          Cutoff line <span className="font-score">{pools.line.toFixed(2)}</span> overall
+          <span className="text-chalk/40"> ±{pct}% scouting</span>
+        </p>
+      </div>
+      <p className="text-xs text-chalk/50" title="Players in this range can be graded either way">
+        Bubble <span className="font-score">{pools.bubble[0].toFixed(1)}–{pools.bubble[1].toFixed(1)}</span>
+        <span className="mx-1 text-chalk/30">·</span>
+        aiming for the top {Math.round(pools.majorShare * 100)}% in the majors
+      </p>
+      <p className="flex items-center gap-3 font-score text-xs">
+        <span className="flex items-center gap-1.5">
+          <LeagueBadge league="major" /> {pools.major}
+        </span>
+        <span className="flex items-center gap-1.5">
+          <LeagueBadge league="minor" /> {pools.minor}
+        </span>
+        {pools.unsorted > 0 && (
+          <span className="flex items-center gap-1.5">
+            <LeagueBadge league={null} /> {pools.unsorted}
+          </span>
+        )}
+      </p>
+      <Button className="ml-auto" onClick={onSort} disabled={busy}>
+        {pools.major + pools.minor === 0 ? 'Sort into leagues' : 'Re-sort leagues'}
+      </Button>
+    </Card>
+  )
+}
+
 export default function Players(): JSX.Element {
   const players = useApi(() => window.api.players.list())
   const teamMap = useApi(() => window.api.teams.playerTeamMap())
   const teams = useApi(() => window.api.teams.list())
+  const pools = useApi(() => window.api.leagues.pools())
   const { run, busy, error, clearError } = useAction()
 
   const [editing, setEditing] = useState<Player | 'new' | null>(null)
   const [generating, setGenerating] = useState(false)
+  const [search, setSearch] = useState('')
+  const [starsOnly, setStarsOnly] = useState(false)
+  const [leagueFilter, setLeagueFilter] = useState<League | 'all'>('all')
+  const [notice, setNotice] = useState<string | null>(null)
 
   const refresh = (): void => {
     players.reload()
     teamMap.reload()
+    pools.reload()
   }
+
+  const sortLeagues = (): void => {
+    void run(async () => {
+      const s = await window.api.leagues.sortPlayers()
+      setNotice(`Sorted: ${s.major} major-league and ${s.minor} minor-league players.`)
+      refresh()
+    })
+  }
+
+  const seedTrainers = (): void => {
+    void run(async () => {
+      const { added, total } = await window.api.players.seedTrainers()
+      setNotice(
+        added === 0
+          ? `All ${total} trainers are already in the league.`
+          : `Added ${added} trainers (${total} in the roster).`
+      )
+      refresh()
+    })
+  }
+
+  const needle = search.trim().toLowerCase()
+  const shown = (players.data ?? [])
+    .filter((p) => !starsOnly || isStar(p))
+    .filter((p) => leagueFilter === 'all' || p.league === leagueFilter)
+    .filter((p) => needle === '' || p.name.toLowerCase().includes(needle))
+  const starCount = (players.data ?? []).filter(isStar).length
 
   const generate = (opts: {
     count: number
@@ -305,9 +391,9 @@ export default function Players(): JSX.Element {
     })
   }
 
-  const teamName = (playerId: number): string | null => {
+  const teamOf = (playerId: number): Team | null => {
     const teamId = teamMap.data?.[playerId]
-    return teams.data?.find((t) => t.id === teamId)?.name ?? null
+    return teams.data?.find((t) => t.id === teamId) ?? null
   }
 
   return (
@@ -317,6 +403,9 @@ export default function Players(): JSX.Element {
         subtitle="Everyone in the league. Ratings run 1–15; 8 is average."
         actions={
           <>
+            <Button onClick={seedTrainers} disabled={busy}>
+              Add trainer roster
+            </Button>
             <Button
               onClick={() => {
                 setGenerating(true)
@@ -339,6 +428,14 @@ export default function Players(): JSX.Element {
       />
 
       {error && <Banner message={error} onDismiss={clearError} />}
+      {notice && (
+        <div className="mb-4 flex items-center justify-between rounded border border-field-600 bg-field-800 px-4 py-2 text-sm">
+          {notice}
+          <button onClick={() => setNotice(null)} className="text-chalk/40 hover:text-chalk">
+            ✕
+          </button>
+        </div>
+      )}
 
       {generating && (
         <GenerateForm onGenerate={generate} onCancel={() => setGenerating(false)} busy={busy} />
@@ -354,19 +451,48 @@ export default function Players(): JSX.Element {
         />
       )}
 
+      {pools.data && (players.data?.length ?? 0) > 0 && (
+        <PoolPanel pools={pools.data} onSort={sortLeagues} busy={busy} />
+      )}
+
       {players.loading ? (
         <Loading />
       ) : players.data?.length === 0 ? (
         <Empty>
-          No players yet. Hit <span className="text-chalk/60">Generate players</span> to fill out a
+          No players yet. Hit <span className="text-chalk/60">Add trainer roster</span> for the full
+          cast of trainers, <span className="text-chalk/60">Generate players</span> to fill out a
           league in one go, or add them one at a time.
         </Empty>
       ) : (
+        <>
+        <div className="mb-3 flex flex-wrap items-center gap-3">
+          <Input value={search} onChange={setSearch} placeholder="Search players…" className="w-64" />
+          <label className="flex cursor-pointer items-center gap-2 text-sm text-chalk/70">
+            <input type="checkbox" checked={starsOnly} onChange={(e) => setStarsOnly(e.target.checked)} />
+            All-stars only <span className="text-xs text-star">({starCount})</span>
+          </label>
+          <Select
+            className="w-44"
+            value={leagueFilter}
+            onChange={(v) => setLeagueFilter(v as League | 'all')}
+            options={[
+              { value: 'all', label: 'Both pools' },
+              { value: 'major', label: 'Major-league pool' },
+              { value: 'minor', label: 'Minor-league pool' }
+            ]}
+          />
+          <span className="ml-auto text-xs text-chalk/40">
+            {shown.length} of {players.data?.length ?? 0}
+          </span>
+        </div>
         <Card className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b border-field-700 text-left text-xs uppercase tracking-wider text-chalk/40">
                 <th className="px-4 py-2 font-medium">Name</th>
+                <th className="px-4 py-2 font-medium" title="Talent pool from the pre-season sort">
+                  Pool
+                </th>
                 <th className="px-4 py-2 font-medium">Team</th>
                 <th className="px-4 py-2 text-right font-medium" title="Average of all eight ratings">
                   Overall
@@ -376,17 +502,36 @@ export default function Players(): JSX.Element {
               </tr>
             </thead>
             <tbody className="divide-y divide-field-800">
-              {players.data?.map((p) => {
+              {shown.map((p) => {
                 const ovr = averageRating(p)
                 const kind = classify(p)
                 return (
                   <tr key={p.id} className="hover:bg-field-800/40">
+                    <td className="px-4 py-1.5">
+                      <span className="flex items-center gap-2.5">
+                        <Sprite sprite={p.sprite} name={p.name} size={40} />
+                        <span>
+                          <PlayerLink id={p.id}>{p.name}</PlayerLink>
+                          <span className="ml-2 text-xs text-chalk/30">{p.gender}</span>
+                          <PlayerBadge player={p} className="ml-2" />
+                        </span>
+                      </span>
+                    </td>
                     <td className="px-4 py-2">
-                      {p.name}
-                      <span className="ml-2 text-xs text-chalk/30">{p.gender}</span>
+                      <LeagueBadge league={p.league} />
                     </td>
                     <td className="px-4 py-2 text-chalk/50">
-                      {teamName(p.id) ?? <span className="text-chalk/25">Free agent</span>}
+                      {(() => {
+                        const team = teamOf(p.id)
+                        return team ? (
+                          <span className="flex items-center gap-2">
+                            <TeamLogo team={team} size={20} />
+                            {team.name}
+                          </span>
+                        ) : (
+                          <span className="text-chalk/25">Free agent</span>
+                        )
+                      })()}
                     </td>
                     <td className="px-4 py-2 text-right">
                       <span className="font-score">{ovr.toFixed(1)}</span>
@@ -415,6 +560,7 @@ export default function Players(): JSX.Element {
             </tbody>
           </table>
         </Card>
+        </>
       )}
     </>
   )

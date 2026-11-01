@@ -2,8 +2,11 @@ import type { GameState, Half, OutcomeKind, Pitch, Ratings, RunnerEvent } from '
 import { OUTCOMES, fieldersFor, notation } from './outcomes'
 import { applyOutcome, battingSide, fieldingSide, type GameRules } from './state'
 import {
+  BASE_DOUBLE_PLAY_CHANCE,
   BASE_ERROR_CHANCE,
   BASE_EXTRA_BASE_CHANCE,
+  BASE_GROUNDOUT_ADVANCE_CHANCE,
+  BASE_TAG_UP_CHANCE,
   LAMBDA,
   LEAGUE_BASE,
   mult
@@ -67,7 +70,11 @@ const SAMPLEABLE: OutcomeKind[] = [
 ]
 
 const INFIELD = [1, 3, 4, 5, 6]
+/** How each infielder starts a double play: lead runner forced at second, batter at first. */
+const DOUBLE_PLAY_RELAY: Record<number, string> = { 1: '1-6-3', 3: '3-6-3', 4: '4-6-3', 5: '5-4-3', 6: '6-4-3' }
 const OUTFIELD = [7, 8, 9]
+/** Grounders to these fielders are hit behind a runner on second. */
+const RIGHT_SIDE = [1, 3, 4]
 
 function pick<T>(rng: RNG, arr: T[]): T {
   return arr[Math.floor(rng() * arr.length)]
@@ -222,28 +229,58 @@ export function simulatePA(state: GameState, rules: GameRules, ctx: SimContext):
     if (rng() < errChance) outcome = 'error'
   }
 
-  const fielders = fieldersFor(outcome, pos)
+  // A grounder with a runner on first and fewer than two outs can be turned into two: the
+  // fielder's glove against the batter's legs.
+  let doublePlay = false
+  if (outcome === 'groundout' && pos !== null && state.bases[0] !== null && state.outs < 2) {
+    const glove = byPosition.get(pos)?.ratings.fielding ?? 8
+    const chance = Math.min(0.75, (BASE_DOUBLE_PLAY_CHANCE * mult(glove)) / mult(batterSlot.ratings.speed))
+    doublePlay = rng() < chance
+  }
 
   // Runners test the fielder's arm with their legs.
   const extra: [number, number, number] = [0, 0, 0]
-  if (['single', 'double', 'error'].includes(outcome)) {
-    const armPos = pos ?? 8
-    const arm = byPosition.get(armPos)?.ratings.arm ?? 8
-    for (let i = 0; i < 3; i++) {
-      const runner = state.bases[i]
-      if (!runner) continue
-      const speed = batLineup.slots.find((s) => s.player_id === runner.player_id)?.ratings.speed ?? 8
-      const chance = Math.min(0.9, (BASE_EXTRA_BASE_CHANCE * mult(speed)) / mult(arm))
-      if (rng() < chance) extra[i] = 1
-    }
+  const arm = byPosition.get(pos ?? 8)?.ratings.arm ?? 8
+  const sends = (i: number, base: number): boolean => {
+    const runner = state.bases[i]
+    if (!runner) return false
+    const speed = batLineup.slots.find((s) => s.player_id === runner.player_id)?.ratings.speed ?? 8
+    return rng() < Math.min(0.9, (base * mult(speed)) / mult(arm))
   }
+
+  if (['single', 'double', 'error'].includes(outcome)) {
+    for (let i = 0; i < 3; i++) if (sends(i, BASE_EXTRA_BASE_CHANCE)) extra[i] = 1
+  }
+
+  // A productive out: with the throw going to first, a runner who isn't forced can move up.
+  // Forced runners advance on their own (see advance.ts). Pointless if the play ends the inning.
+  if (outcome === 'groundout' && pos !== null && state.outs + (doublePlay ? 2 : 1) < 3) {
+    const forcedSecond = state.bases[0] !== null
+    const forcedThird = forcedSecond && state.bases[1] !== null
+    if (!forcedThird && sends(2, BASE_GROUNDOUT_ADVANCE_CHANCE)) extra[2] = 1
+    // From second, a ball to the right side is behind the runner; one to the left is in front.
+    const side = RIGHT_SIDE.includes(pos) ? 1.5 : 0.5
+    if (!forcedSecond && sends(1, BASE_GROUNDOUT_ADVANCE_CHANCE * side)) extra[1] = 1
+  }
+
+  // Tagging up on a fly to the outfield. A runner who tags from third makes it a sac fly.
+  if ((outcome === 'flyout' || outcome === 'sacfly') && pos !== null && OUTFIELD.includes(pos) && state.outs < 2) {
+    if (outcome === 'flyout' && sends(2, BASE_TAG_UP_CHANCE)) outcome = 'sacfly'
+    // Second only tags if third is clear — the runner from third went, or there wasn't one.
+    const thirdClear = state.bases[2] === null || outcome === 'sacfly'
+    const deepRight = pos === 9 ? 1.5 : 1
+    if (thirdClear && sends(1, BASE_TAG_UP_CHANCE * 0.35 * deepRight)) extra[1] = 1
+  }
+
+  const fielders = doublePlay ? DOUBLE_PLAY_RELAY[pos!] ?? '6-4-3' : fieldersFor(outcome, pos)
 
   const { pitches, balls, strikes } = buildPitchSequence(rng, outcome)
 
   const res = applyOutcome(state, rules, {
     batter: { player_id: batterSlot.player_id, order_slot: batterSlot.order_slot },
     outcome,
-    extra
+    extra,
+    thrownOut: doublePlay ? [true, false, false] : undefined
   })
 
   const pa: SimPA = {

@@ -15,7 +15,8 @@ import { extname, join, normalize } from 'path'
  * your league.
  */
 
-const PORT = 3000
+// SOFTBALL_PORT moves it, so a test copy can run beside the real app.
+const PORT = Number(process.env.SOFTBALL_PORT) || 3000
 
 let server: Server | null = null
 let address: string | null = null

@@ -1,12 +1,13 @@
 import { app, BrowserWindow, ipcMain, shell } from 'electron'
 import { join } from 'path'
-import { closeDb, getDb } from './db'
+import { closeDb } from './db'
 import { callHandler, handlers } from './handlers'
+import { restore } from './services/regions'
 import { startServer, stopServer } from './server'
 
 // userData is derived from the app name, and an unpackaged Electron defaults that to
-// "Electron" — which would put the development league in a different file from the packaged
-// one. Pin it so there is exactly one league.db wherever the app is run from.
+// "Electron" — which would put the development regions in a different folder from the packaged
+// ones. Pin it so there is one set of regions wherever the app is run from.
 app.setName('Softball Hub')
 
 /** The desktop window talks to the same handler table the phone does, just over IPC. */
@@ -50,9 +51,9 @@ function createWindow(): void {
 }
 
 app.whenReady().then(() => {
-  // Open (and migrate) the database once, up front, so a failure here surfaces at launch
-  // rather than on the first click.
-  getDb()
+  // Reopen (and migrate) the region that was open last, up front, so a failure here surfaces at
+  // launch rather than on the first click. With none, the app opens on the Regions page.
+  restore()
   registerIpc()
 
   // The phone loads the built renderer over HTTP. In dev that bundle may not exist yet — the

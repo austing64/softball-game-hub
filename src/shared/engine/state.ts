@@ -77,6 +77,8 @@ export interface OutcomeInput {
   outcome: OutcomeKind
   /** Extra bases for the runners starting on first/second/third. */
   extra?: [number, number, number]
+  /** Runners put out on the bases during the play, by starting base. */
+  thrownOut?: [boolean, boolean, boolean]
 }
 
 export interface OutcomeResult {
@@ -113,7 +115,8 @@ export function applyOutcome(state: GameState, rules: GameRules, input: OutcomeI
     batter: input.batter,
     outcome: input.outcome,
     outs: state.outs,
-    extra: input.extra
+    extra: input.extra,
+    thrownOut: input.thrownOut
   })
 
   const next = clone(state)

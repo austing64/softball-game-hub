@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import type { LineupInput, Player } from '@shared/types'
 import { POSITIONS } from '@shared/types'
+import Sprite, { markText } from './Sprite'
 import { Banner, Button, Card, Loading, Select, TeamDot } from '../components/ui'
+import TeamLogo, { type TeamBadge } from './TeamLogo'
 import { useAction, useApi } from '../lib/useApi'
 
 /**
@@ -13,12 +15,15 @@ export default function LineupEditor({
   teamId,
   teamName,
   teamColor,
+  team,
   onSaved
 }: {
   gameId: number
   teamId: number
   teamName: string
   teamColor: string
+  /** The team's badge; falls back to a colour dot without it. */
+  team?: TeamBadge
   onSaved: () => void
 }): JSX.Element {
   const roster = useApi(() => window.api.teams.roster(teamId), [teamId])
@@ -81,7 +86,7 @@ export default function LineupEditor({
     <Card className="p-5">
       <div className="mb-4 flex items-center justify-between">
         <h3 className="flex items-center gap-2 font-medium">
-          <TeamDot color={teamColor} />
+          {team ? <TeamLogo team={team} size={28} /> : <TeamDot color={teamColor} />}
           {teamName}
         </h3>
         <Button onClick={autoFill} disabled={busy}>
@@ -95,6 +100,10 @@ export default function LineupEditor({
         {slots.map((slot, i) => (
           <div key={i} className="flex items-center gap-2">
             <span className="w-5 shrink-0 font-score text-sm text-chalk/40">{i + 1}</span>
+            {(() => {
+              const p = players.find((pl) => pl.id === slot.player_id)
+              return <Sprite sprite={p?.sprite} name={p?.name ?? '?'} size={32} />
+            })()}
 
             <Select
               className="flex-1"
@@ -104,7 +113,7 @@ export default function LineupEditor({
                 { value: 0, label: '— pick a player —' },
                 ...players.map((p) => ({
                   value: p.id,
-                  label: p.name,
+                  label: `${markText(p)}${p.name}`,
                   // Grey out anyone already batting somewhere else in this order.
                   disabled: chosen.includes(p.id) && p.id !== slot.player_id
                 }))

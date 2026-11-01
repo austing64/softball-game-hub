@@ -1,5 +1,7 @@
-import type { Game, GameWithTeams, Season, SeriesState, TeamStanding } from '../../shared/types'
+import type { Game, GameWithTeams, League, Season, SeriesState, Team, TeamStanding } from '../../shared/types'
+import { LEAGUE_LABEL, LEAGUES } from '../../shared/types'
 import { getDb, tx } from '../db'
+import { doubleRoundRobin } from '../../shared/engine/schedule'
 
 export function listSeasons(): Season[] {
   return getDb().prepare('SELECT * FROM seasons ORDER BY id DESC').all() as Season[]
@@ -25,28 +27,68 @@ export function seasonTeamIds(seasonId: number): number[] {
   return rows.map((r) => r.team_id)
 }
 
+/** Which league each team in the season played in. */
+export function seasonLeagues(seasonId: number): Map<number, League> {
+  const rows = getDb()
+    .prepare('SELECT team_id, league FROM season_teams WHERE season_id = ?')
+    .all(seasonId) as { team_id: number; league: League }[]
+  return new Map(rows.map((r) => [r.team_id, r.league]))
+}
+
+/** True when the season has teams in both leagues. */
+export function hasTwoLeagues(seasonId: number): boolean {
+  return new Set(seasonLeagues(seasonId).values()).size === 2
+}
+
 /**
- * Lock in the teams and build the schedule: a double round-robin where every pair meets
- * twice, once at each team's home. Uses the circle method, so with an odd number of teams
- * exactly one team sits out each round.
+ * The league whose title the playoffs decide: the majors, unless the season is a minor-league
+ * season only. The minors' regular-season table decides promotion; they have no bracket.
+ */
+export function playoffLeague(seasonId: number): League {
+  return [...seasonLeagues(seasonId).values()].includes('major') ? 'major' : 'minor'
+}
+
+/**
+ * Lock in the teams and build the schedule. Each league plays its own double round-robin, where
+ * every pair meets twice, once at each team's home. Uses the circle method, so with an odd number
+ * of teams exactly one team sits out each round. Both leagues share round numbers, so a round is
+ * one slate across the whole league.
  */
 export function startSeason(seasonId: number, teamIds: number[]): GameWithTeams[] {
   if (teamIds.length < 2) throw new Error('A season needs at least 2 teams.')
+
+  const leagueOf = new Map(
+    (getDb().prepare('SELECT id, league FROM teams').all() as { id: number; league: League }[]).map((t) => [
+      t.id,
+      t.league
+    ])
+  )
+  const byLeague = LEAGUES.map((league) => ({
+    league,
+    ids: teamIds.filter((id) => (leagueOf.get(id) ?? 'major') === league)
+  })).filter((l) => l.ids.length > 0)
+  for (const l of byLeague) {
+    if (l.ids.length < 2) {
+      throw new Error(`The ${LEAGUE_LABEL[l.league]} needs at least 2 teams to play a schedule — add another or move this one.`)
+    }
+  }
 
   return tx(() => {
     const db = getDb()
     db.prepare('DELETE FROM season_teams WHERE season_id = ?').run(seasonId)
     db.prepare("DELETE FROM games WHERE season_id = ? AND status = 'scheduled'").run(seasonId)
 
-    const insTeam = db.prepare('INSERT INTO season_teams (season_id, team_id) VALUES (?, ?)')
-    for (const t of teamIds) insTeam.run(seasonId, t)
+    const insTeam = db.prepare('INSERT INTO season_teams (season_id, team_id, league) VALUES (?, ?, ?)')
+    for (const l of byLeague) for (const t of l.ids) insTeam.run(seasonId, t, l.league)
 
     const insGame = db.prepare(
       `INSERT INTO games (season_id, away_team_id, home_team_id, round_type, round_no, status)
        VALUES (?, ?, ?, 'regular', ?, 'scheduled')`
     )
-    for (const g of doubleRoundRobin(teamIds)) {
-      insGame.run(seasonId, g.away, g.home, g.round)
+    for (const l of byLeague) {
+      for (const g of doubleRoundRobin(l.ids)) {
+        insGame.run(seasonId, g.away, g.home, g.round)
+      }
     }
 
     db.prepare("UPDATE seasons SET status = 'regular' WHERE id = ?").run(seasonId)
@@ -54,48 +96,14 @@ export function startSeason(seasonId: number, teamIds: number[]): GameWithTeams[
   })
 }
 
-/**
- * Circle method: fix one team, rotate the rest. Produces a single round-robin, which we
- * then run twice with home and away flipped so every pair plays each other exactly twice.
- */
-export function doubleRoundRobin(teamIds: number[]): { home: number; away: number; round: number }[] {
-  const teams = [...teamIds]
-  const bye = -1
-  if (teams.length % 2 === 1) teams.push(bye)
-
-  const n = teams.length
-  const roundsPerLeg = n - 1
-  const half = n / 2
-  const games: { home: number; away: number; round: number }[] = []
-
-  let rotation = [...teams]
-  for (let leg = 0; leg < 2; leg++) {
-    rotation = [...teams]
-    for (let round = 0; round < roundsPerLeg; round++) {
-      for (let i = 0; i < half; i++) {
-        const a = rotation[i]
-        const b = rotation[n - 1 - i]
-        if (a === bye || b === bye) continue
-        // Alternate who hosts within a leg, then flip the whole thing for the second leg,
-        // so each pairing ends up with one home game apiece.
-        const aHome = (round + i) % 2 === 0
-        const home = leg === 0 ? (aHome ? a : b) : aHome ? b : a
-        const away = home === a ? b : a
-        games.push({ home, away, round: leg * roundsPerLeg + round + 1 })
-      }
-      // Rotate everything except the first element.
-      rotation = [rotation[0], rotation[n - 1], ...rotation.slice(1, n - 1)]
-    }
-  }
-  return games
-}
-
 export function listGames(seasonId: number): GameWithTeams[] {
   return getDb()
     .prepare(
       `SELECT g.*,
               a.name AS away_team_name, a.color AS away_team_color,
-              h.name AS home_team_name, h.color AS home_team_color
+              h.name AS home_team_name, h.color AS home_team_color,
+              a.element AS away_team_element, h.element AS home_team_element,
+              a.pokemon AS away_team_pokemon, h.pokemon AS home_team_pokemon
        FROM games g
        JOIN teams a ON a.id = g.away_team_id
        JOIN teams h ON h.id = g.home_team_id
@@ -111,29 +119,42 @@ export function listGames(seasonId: number): GameWithTeams[] {
  * Standings from finalized games only. Ties are real: a regular-season game that's level
  * after seven innings stays level, so the table is W-L-T.
  * Tiebreakers, in order: win pct, head-to-head record, run differential, runs scored.
+ *
+ * Pass a league for that league's table alone. Without one, every team comes back, the majors'
+ * table first and then the minors', each ranked and measured for games-back on its own.
+ *
+ * Pass `beforeRound` for the table as it stood before that round was played — the My Team hub
+ * animates from that table to the current one after each round.
  */
-export function standings(seasonId: number): TeamStanding[] {
+export function standings(seasonId: number, league?: League, beforeRound?: number): TeamStanding[] {
+  if (league === undefined) {
+    return LEAGUES.flatMap((l) => standings(seasonId, l, beforeRound))
+  }
+
   const db = getDb()
   const teams = db
     .prepare(
-      `SELECT t.id, t.name, t.color FROM teams t
+      `SELECT t.id, t.name, t.color, t.element, t.pokemon, st.league FROM teams t
        JOIN season_teams st ON st.team_id = t.id
-       WHERE st.season_id = ?`
+       WHERE st.season_id = ? AND st.league = ?`
     )
-    .all(seasonId) as { id: number; name: string; color: string }[]
+    .all(seasonId, league) as Pick<Team, 'id' | 'name' | 'color' | 'element' | 'pokemon' | 'league'>[]
 
   const games = db
     .prepare(
       `SELECT * FROM games
-       WHERE season_id = ? AND status = 'final' AND round_type = 'regular'
+       WHERE season_id = ? AND status = 'final' AND round_type = 'regular' AND round_no < ?
        ORDER BY id`
     )
-    .all(seasonId) as Game[]
+    .all(seasonId, beforeRound ?? Number.MAX_SAFE_INTEGER) as Game[]
 
   const rows: TeamStanding[] = teams.map((t) => ({
     team_id: t.id,
     team_name: t.name,
     color: t.color,
+    element: t.element,
+    pokemon: t.pokemon,
+    league: t.league,
     w: 0,
     l: 0,
     t: 0,
@@ -273,8 +294,14 @@ export function startPlayoffs(seasonId: number): GameWithTeams[] {
   if (!regularSeasonComplete(seasonId)) {
     throw new Error('Every regular-season game has to be final before the playoffs can start.')
   }
-  const table = standings(seasonId)
-  if (table.length < 4) throw new Error('A top-4 playoff needs at least 4 teams in the season.')
+  const table = standings(seasonId, playoffLeague(seasonId))
+  if (table.length < 4) {
+    throw new Error(
+      hasTwoLeagues(seasonId)
+        ? 'A top-4 playoff needs at least 4 teams in the Major League.'
+        : 'A top-4 playoff needs at least 4 teams in the season.'
+    )
+  }
 
   return tx(() => {
     const db = getDb()
@@ -331,7 +358,7 @@ export function seriesState(seasonId: number, seriesId: string): SeriesState | n
  * settled, the championship series opens with the better seed at home.
  */
 export function advancePlayoffs(seasonId: number): void {
-  const table = standings(seasonId)
+  const table = standings(seasonId, playoffLeague(seasonId))
   const seedOf = (teamId: number): number => table.findIndex((t) => t.team_id === teamId) + 1
 
   const sf1 = seriesState(seasonId, SERIES.SF1)

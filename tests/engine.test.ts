@@ -118,6 +118,52 @@ describe('advancement', () => {
     const res = advance({ bases, batter: r(4), outcome: 'groundout', outs: 2, extra: [0, 0, 1] })
     expect(res.runs).toBe(0)
   })
+
+  it('moves forced runners up on a groundout', () => {
+    const bases: Bases = [r(1), r(2), null]
+    const res = advance({ bases, batter: r(4), outcome: 'groundout', outs: 0 })
+    expect(res.outsRecorded).toBe(1)
+    expect(res.bases[0]).toBeNull()
+    expect(res.bases[1]?.player_id).toBe(1)
+    expect(res.bases[2]?.player_id).toBe(2)
+  })
+
+  it('holds runners who are not forced on a groundout unless sent', () => {
+    const bases: Bases = [null, r(2), r(3)]
+    const held = advance({ bases, batter: r(4), outcome: 'groundout', outs: 0 })
+    expect(held.runs).toBe(0)
+    expect(held.bases[1]?.player_id).toBe(2)
+    expect(held.bases[2]?.player_id).toBe(3)
+
+    const sent = advance({ bases, batter: r(4), outcome: 'groundout', outs: 1, extra: [0, 1, 1] })
+    expect(sent.runs).toBe(1)
+    expect(sent.rbi).toBe(1) // a productive out drives in the run
+    expect(sent.bases[2]?.player_id).toBe(2)
+  })
+
+  it('scores a run on a double play with nobody out, but credits no RBI', () => {
+    const bases: Bases = [r(1), r(2), r(3)]
+    const res = advance({ bases, batter: r(4), outcome: 'groundout', outs: 0, thrownOut: [true, false, false] })
+    expect(res.outsRecorded).toBe(2)
+    expect(res.runs).toBe(1)
+    expect(res.rbi).toBe(0)
+    expect(res.bases[0]).toBeNull()
+    expect(res.bases[1]).toBeNull()
+    expect(res.bases[2]?.player_id).toBe(2)
+  })
+
+  it('erases the run when a double play is the third out', () => {
+    const bases: Bases = [r(1), r(2), r(3)]
+    const res = advance({ bases, batter: r(4), outcome: 'groundout', outs: 1, thrownOut: [true, false, false] })
+    expect(res.runs).toBe(0)
+  })
+
+  it('lets a runner tag up from second on a flyout', () => {
+    const bases: Bases = [null, r(2), null]
+    const res = advance({ bases, batter: r(4), outcome: 'flyout', outs: 0, extra: [0, 1, 0] })
+    expect(res.outsRecorded).toBe(1)
+    expect(res.bases[2]?.player_id).toBe(2)
+  })
 })
 
 describe('game flow', () => {

@@ -1,7 +1,15 @@
 import { useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
-import type { GameWithTeams, TeamStanding } from '@shared/types'
-import { Banner, Button, Card, Empty, Loading, PageHeader, Table, Td, TeamDot } from '../components/ui'
+import { Link, useNavigate, useParams } from 'react-router-dom'
+import type { GameWithTeams, League, PromotionPlan, Team, TeamStanding } from '@shared/types'
+import { LEAGUE_LABEL, LEAGUES } from '@shared/types'
+import { promotionSpots } from '@shared/engine/leagues'
+import { Banner, Button, Card, Empty, Loading, PageHeader, Table, Td } from '../components/ui'
+import TeamLogo, { gameTeam, rowTeam } from '../components/TeamLogo'
+import LeagueBadge from '../components/LeagueBadge'
+import AllStarCard from '../components/AllStarCard'
+import AwardsCard from '../components/AwardsCard'
+import StandingsBoard from '../components/StandingsBoard'
+import TeamPicker from '../components/TeamPicker'
 import { useAction, useApi } from '../lib/useApi'
 
 const MIN_ROSTER = 9
@@ -27,13 +35,62 @@ function SeasonSetup({ seasonId, onStarted }: { seasonId: number; onStarted: () 
   if (teams.loading || playerTeam.loading) return <Loading />
 
   const eligible = teams.data?.filter((t) => rosterSize(t.id) >= MIN_ROSTER) ?? []
+  const pickedIn = (league: League): number =>
+    picked.filter((id) => teams.data?.find((t) => t.id === id)?.league === league).length
+  const leaguesInPlay = LEAGUES.filter((l) => pickedIn(l) > 0)
+  // The bracket is the majors' if they are playing at all; a lone minor league plays its own.
+  const playoffLeague: League = pickedIn('major') > 0 ? 'major' : 'minor'
+  const problem =
+    picked.length === 0
+      ? null
+      : leaguesInPlay.find((l) => pickedIn(l) < 2)
+        ? `The ${LEAGUE_LABEL[leaguesInPlay.find((l) => pickedIn(l) < 2)!]} needs at least 2 teams.`
+        : pickedIn(playoffLeague) < MIN_TEAMS
+          ? `The playoff bracket needs ${MIN_TEAMS} teams in the ${LEAGUE_LABEL[playoffLeague]}.`
+          : null
+
+  const teamRow = (team: Team): JSX.Element => {
+    const size = rosterSize(team.id)
+    const canPlay = size >= MIN_ROSTER
+    const chosen = picked.includes(team.id)
+    return (
+      <label
+        key={team.id}
+        className={`flex items-center gap-2 rounded px-3 py-2 text-sm ${
+          !canPlay
+            ? 'cursor-not-allowed opacity-40'
+            : chosen
+              ? 'cursor-pointer bg-field-700'
+              : 'cursor-pointer hover:bg-field-800'
+        }`}
+      >
+        <input
+          type="checkbox"
+          disabled={!canPlay}
+          checked={chosen}
+          onChange={() =>
+            setPicked((p) => (p.includes(team.id) ? p.filter((id) => id !== team.id) : [...p, team.id]))
+          }
+          className="accent-field-600"
+        />
+        <TeamLogo team={team} size={22} />
+        <span className="flex-1">{team.name}</span>
+        <span className="font-score text-xs text-chalk/40">
+          {size} {canPlay ? 'players' : `— needs ${MIN_ROSTER - size} more`}
+        </span>
+      </label>
+    )
+  }
+
+  const selectAll = (): void => setPicked(eligible.map((t) => t.id))
 
   return (
     <Card className="p-6">
       <h2 className="font-medium">Choose the teams</h2>
       <p className="mt-1 text-sm text-chalk/50">
-        Every team plays every other team twice. A team needs {MIN_ROSTER} players before it can
-        field a lineup, and the playoff bracket needs at least {MIN_TEAMS} teams.
+        Each league plays its own schedule: every team meets every other team in its league twice.
+        The Major League's top {MIN_TEAMS} play off for the title, and the minors' best are
+        promoted. A team needs {MIN_ROSTER} players before it can field a lineup.
       </p>
 
       {error && <div className="mt-4">{<Banner message={error} onDismiss={clearError} />}</div>}
@@ -45,49 +102,35 @@ function SeasonSetup({ seasonId, onStarted }: { seasonId: number; onStarted: () 
           </Empty>
         </div>
       ) : (
-        <div className="mt-4 grid gap-1 md:grid-cols-2">
-          {teams.data?.map((team) => {
-            const size = rosterSize(team.id)
-            const canPlay = size >= MIN_ROSTER
-            const chosen = picked.includes(team.id)
+        <div className="mt-4 space-y-4">
+          {LEAGUES.map((league) => {
+            const inLeague = teams.data?.filter((t) => t.league === league) ?? []
+            if (inLeague.length === 0) return null
             return (
-              <label
-                key={team.id}
-                className={`flex items-center gap-2 rounded px-3 py-2 text-sm ${
-                  !canPlay
-                    ? 'cursor-not-allowed opacity-40'
-                    : chosen
-                      ? 'cursor-pointer bg-field-700'
-                      : 'cursor-pointer hover:bg-field-800'
-                }`}
-              >
-                <input
-                  type="checkbox"
-                  disabled={!canPlay}
-                  checked={chosen}
-                  onChange={() =>
-                    setPicked((p) =>
-                      p.includes(team.id) ? p.filter((id) => id !== team.id) : [...p, team.id]
-                    )
-                  }
-                  className="accent-field-600"
-                />
-                <TeamDot color={team.color} />
-                <span className="flex-1">{team.name}</span>
-                <span className="font-score text-xs text-chalk/40">
-                  {size} {canPlay ? 'players' : `— needs ${MIN_ROSTER - size} more`}
-                </span>
-              </label>
+              <div key={league}>
+                <p className="mb-1 flex items-center gap-2 text-xs text-chalk/40">
+                  <LeagueBadge league={league} long />
+                  {pickedIn(league)} picked
+                </p>
+                <div className="grid gap-1 md:grid-cols-2">{inLeague.map(teamRow)}</div>
+              </div>
             )
           })}
         </div>
       )}
 
       <div className="mt-6 flex items-center justify-end gap-3">
-        <span className="text-sm text-chalk/40">
-          {picked.length} of {MIN_TEAMS} needed
+        <span className={`text-sm ${problem ? 'text-clay' : 'text-chalk/40'}`}>
+          {problem ?? `${picked.length} teams`}
         </span>
-        <Button variant="primary" onClick={start} disabled={busy || picked.length < MIN_TEAMS}>
+        <Button onClick={selectAll} disabled={busy || eligible.length === 0}>
+          Pick every eligible team
+        </Button>
+        <Button
+          variant="primary"
+          onClick={start}
+          disabled={busy || picked.length < MIN_TEAMS || problem !== null}
+        >
           Start season — generate schedule
         </Button>
       </div>
@@ -95,39 +138,39 @@ function SeasonSetup({ seasonId, onStarted }: { seasonId: number; onStarted: () 
   )
 }
 
-function Standings({ table }: { table: TeamStanding[] }): JSX.Element {
+export function PromotionCard({ plan }: { plan: PromotionPlan }): JSX.Element {
+  const list = (rows: TeamStanding[], arrow: string, tone: string): JSX.Element => (
+    <div className="space-y-1">
+      {rows.map((r) => (
+        <p key={r.team_id} className="flex items-center gap-2 text-sm">
+          <span className={tone}>{arrow}</span>
+          <TeamLogo team={rowTeam(r)} size={20} />
+          {r.team_name}
+        </p>
+      ))}
+    </div>
+  )
   return (
-    <Card>
-      <Table head={['Team', 'W', 'L', 'T', 'PCT', 'GB', 'RS', 'RA', 'Diff', 'Streak']}>
-        {table.map((row, i) => (
-          <tr key={row.team_id} className={i < 4 ? 'bg-field-800/30' : ''}>
-            <Td align="left">
-              <span className="flex items-center gap-2">
-                {/* The top four make the playoffs — worth seeing at a glance. */}
-                <span className="w-4 font-score text-xs text-chalk/30">{i + 1}</span>
-                <TeamDot color={row.color} />
-                {row.team_name}
-              </span>
-            </Td>
-            <Td>{row.w}</Td>
-            <Td>{row.l}</Td>
-            <Td>{row.t}</Td>
-            <Td>{row.pct.toFixed(3).replace(/^0/, '')}</Td>
-            <Td>{row.gb === 0 ? '—' : row.gb.toFixed(1)}</Td>
-            <Td>{row.rs}</Td>
-            <Td>{row.ra}</Td>
-            <Td className={row.diff > 0 ? 'text-field-600' : row.diff < 0 ? 'text-clay' : ''}>
-              {row.diff > 0 ? `+${row.diff}` : row.diff}
-            </Td>
-            <Td>{row.streak || '—'}</Td>
-          </tr>
-        ))}
-      </Table>
+    <Card className="p-4">
+      <p className="mb-3 text-xs uppercase tracking-wider text-chalk/40">
+        Promotion &amp; relegation —{' '}
+        {plan.applied ? 'done' : plan.settled ? 'happens when the offseason opens' : 'if the season ended today'}
+      </p>
+      <div className="grid gap-4 md:grid-cols-2">
+        <div>
+          <p className="mb-1.5 text-xs text-chalk/50">Up to the majors</p>
+          {list(plan.promoted, '▲', 'text-field-600')}
+        </div>
+        <div>
+          <p className="mb-1.5 text-xs text-chalk/50">Down to the minors</p>
+          {list(plan.relegated, '▼', 'text-clay')}
+        </div>
+      </div>
     </Card>
   )
 }
 
-function GameRow({ game }: { game: GameWithTeams }): JSX.Element {
+export function GameRow({ game, minor = false }: { game: GameWithTeams; minor?: boolean }): JSX.Element {
   const final = game.status === 'final'
   const awayWon = game.away_score > game.home_score
   const homeWon = game.home_score > game.away_score
@@ -138,7 +181,7 @@ function GameRow({ game }: { game: GameWithTeams }): JSX.Element {
       className="flex items-center gap-4 rounded border border-field-800 px-4 py-2.5 text-sm hover:border-field-600 hover:bg-field-800/40"
     >
       <span className="flex flex-1 items-center gap-2">
-        <TeamDot color={game.away_team_color} />
+        <TeamLogo team={gameTeam(game, 'away')} size={22} />
         <span className={final && !awayWon ? 'text-chalk/40' : ''}>{game.away_team_name}</span>
       </span>
 
@@ -156,8 +199,10 @@ function GameRow({ game }: { game: GameWithTeams }): JSX.Element {
 
       <span className="flex flex-1 items-center justify-end gap-2">
         <span className={final && !homeWon ? 'text-chalk/40' : ''}>{game.home_team_name}</span>
-        <TeamDot color={game.home_team_color} />
+        <TeamLogo team={gameTeam(game, 'home')} size={22} />
       </span>
+
+      {minor && <LeagueBadge league="minor" />}
 
       <span className="w-24 shrink-0 text-right text-xs">
         {game.status === 'in_progress' ? (
@@ -181,7 +226,12 @@ export default function SeasonDetail(): JSX.Element {
   const standings = useApi(() => window.api.seasons.standings(seasonId), [seasonId])
   const bracket = useApi(() => window.api.seasons.bracket(seasonId), [seasonId])
   const complete = useApi(() => window.api.seasons.regularSeasonComplete(seasonId), [seasonId])
+  const promotion = useApi(() => window.api.leagues.promotion(seasonId), [seasonId])
+  const awards = useApi(() => window.api.awards.season(seasonId), [seasonId])
+  const allStar = useApi(() => window.api.allstar.game(seasonId), [seasonId])
   const { run, busy, error, clearError } = useAction()
+  const [picking, setPicking] = useState(false)
+  const navigate = useNavigate()
 
   const refresh = (): void => {
     season.reload()
@@ -189,6 +239,9 @@ export default function SeasonDetail(): JSX.Element {
     standings.reload()
     bracket.reload()
     complete.reload()
+    promotion.reload()
+    awards.reload()
+    allStar.reload()
   }
 
   const simRemaining = (): void => {
@@ -216,6 +269,14 @@ export default function SeasonDetail(): JSX.Element {
 
   const rounds = [...new Set(regular.map((g) => g.round_no))].sort((a, b) => a - b)
 
+  const table = standings.data ?? []
+  const tableOf = (league: League): TeamStanding[] => table.filter((r) => r.league === league)
+  const twoLeagues = LEAGUES.every((l) => tableOf(l).length > 0)
+  const spots = twoLeagues ? promotionSpots(tableOf('major').length, tableOf('minor').length) : 0
+  const bracketLeague: League = tableOf('major').length > 0 ? 'major' : 'minor'
+  const isMinorGame = (g: GameWithTeams): boolean =>
+    twoLeagues && table.find((r) => r.team_id === g.home_team_id)?.league === 'minor'
+
   return (
     <>
       <PageHeader
@@ -230,6 +291,21 @@ export default function SeasonDetail(): JSX.Element {
         actions={
           status !== 'setup' && (
             <>
+              {season.data.my_team_id ? (
+                <Link
+                  to={`/seasons/${seasonId}/my-team`}
+                  className="rounded border border-star bg-star px-3 py-1.5 text-sm font-semibold text-field-950 transition-colors hover:bg-star/85"
+                >
+                  ★ My Team
+                </Link>
+              ) : (
+                <button
+                  onClick={() => setPicking(true)}
+                  className="rounded border border-star/50 px-3 py-1.5 text-sm font-medium text-star transition-colors hover:bg-star/10"
+                >
+                  ★ Pick your team
+                </button>
+              )}
               {unplayed > 0 && (
                 <Button variant="primary" onClick={simRemaining} disabled={busy}>
                   {busy ? 'Simulating…' : `Sim remaining (${unplayed})`}
@@ -252,13 +328,50 @@ export default function SeasonDetail(): JSX.Element {
 
       {error && <Banner message={error} onDismiss={clearError} />}
 
+      {picking && (
+        <TeamPicker
+          seasonId={seasonId}
+          current={season.data.my_team_id}
+          onClose={() => setPicking(false)}
+          onPicked={() => navigate(`/seasons/${seasonId}/my-team`)}
+        />
+      )}
+
       {status === 'setup' ? (
         <SeasonSetup seasonId={seasonId} onStarted={refresh} />
       ) : (
         <div className="space-y-8">
+          {status === 'complete' && (awards.data?.length || allStar.data) ? (
+            <section className="space-y-4">
+              <h2 className="text-xs uppercase tracking-widest text-chalk/40">Season honours</h2>
+              {awards.data && <AwardsCard awards={awards.data} title="Season awards" />}
+              {allStar.data && <AllStarCard game={allStar.data} />}
+            </section>
+          ) : status !== 'complete' ? (
+            <p className="text-xs text-chalk/40">
+              ⭐ Once the champion is crowned, the season&apos;s best performers and most improved players meet in the
+              All-Star Game, and the season awards are handed out.
+            </p>
+          ) : null}
+
           <section>
             <h2 className="mb-3 text-xs uppercase tracking-widest text-chalk/40">Standings</h2>
-            {standings.data && <Standings table={standings.data} />}
+            <div className="space-y-4">
+              {LEAGUES.filter((l) => tableOf(l).length > 0).map((league) => (
+                <div key={league}>
+                  <StandingsBoard
+                    table={tableOf(league)}
+                    league={league}
+                    spots={spots}
+                    playoffLeague={bracketLeague}
+                    highlightTeamId={season.data?.my_team_id}
+                    title={twoLeagues}
+                    onTeamClick={(teamId) => navigate(`/teams/${teamId}`)}
+                  />
+                </div>
+              ))}
+              {promotion.data && promotion.data.spots > 0 && <PromotionCard plan={promotion.data} />}
+            </div>
           </section>
 
           {playoff.length > 0 && (
@@ -307,7 +420,7 @@ export default function SeasonDetail(): JSX.Element {
                     {regular
                       .filter((g) => g.round_no === round)
                       .map((g) => (
-                        <GameRow key={g.id} game={g} />
+                        <GameRow key={g.id} game={g} minor={isMinorGame(g)} />
                       ))}
                   </div>
                 </div>

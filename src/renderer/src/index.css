@@ -5,3 +5,16 @@
 body {
   @apply bg-field-950 text-chalk font-sans antialiased;
 }
+
+/*
+ * iOS Safari zooms the page into any field whose text is under 16px when it gets focus.
+ * On touch screens, every text field, dropdown and text box is at least 16px, whatever its
+ * Tailwind size says. The desktop keeps the smaller sizes.
+ */
+@media (pointer: coarse) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='color']),
+  select,
+  textarea {
+    font-size: max(16px, 1em) !important;
+  }
+}

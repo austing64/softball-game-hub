@@ -15,6 +15,11 @@ export interface AdvanceInput {
    * using the runner's Speed against the fielder's Arm.
    */
   extra?: [number, number, number]
+  /**
+   * Runners put out on the bases during the play — thrown out stretching, doubled off — for
+   * the runner starting on each base. Set by tapping a runner on the scoring diamond.
+   */
+  thrownOut?: [boolean, boolean, boolean]
 }
 
 export interface AdvanceResult {
@@ -40,14 +45,17 @@ export function emptyBases(): Bases {
 export function advance(input: AdvanceInput): AdvanceResult {
   const { bases, batter, outcome, outs } = input
   const extra = input.extra ?? [0, 0, 0]
+  const thrownOut = input.thrownOut ?? [false, false, false]
   const info = OUTCOMES[outcome]
+  const forced = forcedChain(bases)
 
   const next: Bases = emptyBases()
   const events: RunnerEvent[] = []
   let runs = 0
   let outsRecorded = 0
 
-  const place = (runner: Runner, from: number, to: number): void => {
+  const place = (runner: Runner, from: number, dest: number): void => {
+    const to = from > 0 && thrownOut[from - 1] ? 0 : dest
     if (to >= HOME) {
       runs++
       events.push({ runner_id: runner.player_id, from_base: from, to_base: HOME, scored: true, out_on_play: false })
@@ -74,7 +82,6 @@ export function advance(input: AdvanceInput): AdvanceResult {
   switch (outcome) {
     case 'walk': {
       // Only forced runners move, and only one base.
-      const forced = forcedChain(bases)
       for (let i = 2; i >= 0; i--) {
         const r = runnerAt(i)
         if (!r) continue
@@ -126,7 +133,6 @@ export function advance(input: AdvanceInput): AdvanceResult {
 
     case 'fielders_choice': {
       // The defense takes the lead forced runner instead of the batter.
-      const forced = forcedChain(bases)
       const leadForced = [2, 1, 0].find((i) => forced[i] && bases[i])
       if (leadForced === undefined) {
         // No one to force out — score it as a groundout on the batter.
@@ -160,8 +166,22 @@ export function advance(input: AdvanceInput): AdvanceResult {
       break
     }
 
+    case 'groundout': {
+      // Forced runners break on contact, so with the throw going to first they take the next
+      // base — unless they were cut down for a double play. Anyone not forced holds unless sent.
+      for (let i = 2; i >= 0; i--) {
+        const r = runnerAt(i)
+        if (!r) continue
+        if (forced[i]) place(r, i + 1, i + 2 + extra[i])
+        else place(r, i + 1, i + 1 + extra[i])
+      }
+      place(batter, 0, 0)
+      break
+    }
+
     default: {
-      // Strikeout and the ordinary outs: the batter is retired, runners hold unless sent.
+      // Strikeout and the balls caught in the air: the batter is retired, runners hold unless
+      // sent (tagging up on a fly ball).
       for (let i = 2; i >= 0; i--) {
         const r = runnerAt(i)
         if (r) place(r, i + 1, i + 1 + extra[i])
@@ -171,12 +191,13 @@ export function advance(input: AdvanceInput): AdvanceResult {
     }
   }
 
-  // A run can't score once the third out is recorded on the play.
+  // A run can't score when the third out is the batter-runner or a force out. (A runner
+  // tagged out later in the play — a timing play — doesn't erase a run that already crossed.)
   if (outs + outsRecorded >= 3 && outcome !== 'homerun') {
-    // Outs recorded on the batter always precede a trailing runner's advance, so runs
-    // only survive if the play ended the inning after they crossed. Softball scoring:
-    // on a force/batter out that is the third out, no runs count.
-    if (outs + info.outsOnBatter >= 3) {
+    const forceOrBatterOut = events.some(
+      (e) => e.out_on_play && (e.from_base === 0 || (outcome !== 'walk' && info.reached && forced[e.from_base - 1]))
+    )
+    if (forceOrBatterOut) {
       runs = 0
       for (const e of events) {
         if (e.scored) {
@@ -187,7 +208,9 @@ export function advance(input: AdvanceInput): AdvanceResult {
     }
   }
 
-  const rbi = outcome === 'error' ? 0 : runs
+  // No RBI on an error, or when the batter grounds into a double play.
+  const groundedIntoDoublePlay = outcome === 'groundout' && outsRecorded >= 2
+  const rbi = outcome === 'error' || groundedIntoDoublePlay ? 0 : runs
 
   return { bases: next, events, runs, rbi, outsRecorded }
 }

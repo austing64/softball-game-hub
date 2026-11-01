@@ -12,21 +12,28 @@ import type {
   Player,
   PlayByPlayEntry,
   Ratings,
-  RunnerEvent
+  RunnerEvent,
+  SimStep
 } from '../../shared/types'
 import { lineScore, rulesFor } from '../../shared/engine/state'
 import { replayState } from '../../shared/engine/replay'
 import { randomSeed, seeded } from '../../shared/engine/rng'
 import {
   simulateHalfInning,
+  simulatePA,
   simulateToEnd,
   type SimContext,
   type SimLineup,
   type SimPA
 } from '../../shared/engine/simulate'
 import { getDb, tx } from '../db'
+import { applyDevelopment, revertDevelopment } from './development'
+import { effectKeys, prepareGame } from './effects'
 import { advancePlayoffs } from './seasons'
 import { getRoster } from './teams'
+import { buildLineup } from '../../shared/engine/lineup'
+import { applyEffects } from '../../shared/engine/effects'
+import { maybePlayAllStarGame } from './allstar'
 
 /** A plate appearance ready to be persisted. Simulation and manual scoring produce
  *  the identical shape — see engine/simulate.ts — so they store identically. */
@@ -37,7 +44,11 @@ const GAME_COLUMNS = `
   a.name  AS away_team_name,
   a.color AS away_team_color,
   h.name  AS home_team_name,
-  h.color AS home_team_color
+  h.color AS home_team_color,
+  a.element AS away_team_element,
+  h.element AS home_team_element,
+  a.pokemon AS away_team_pokemon,
+  h.pokemon AS home_team_pokemon
 `
 
 export function getGame(gameId: number): GameWithTeams | undefined {
@@ -65,7 +76,7 @@ function requireGame(gameId: number): GameWithTeams {
 export function getLineup(gameId: number, teamId: number): LineupSlot[] {
   return getDb()
     .prepare(
-      `SELECT gl.*, p.name AS player_name
+      `SELECT gl.*, p.name AS player_name, p.sprite AS player_sprite
        FROM game_lineups gl
        JOIN players p ON p.id = gl.player_id
        WHERE gl.game_id = ? AND gl.team_id = ?
@@ -87,14 +98,7 @@ export function getLineups(gameId: number): { away: LineupSlot[]; home: LineupSl
  * at-bat ledger references batting-order slots that would no longer mean the same thing.
  */
 export function setLineup(gameId: number, teamId: number, slots: LineupInput[]): LineupSlot[] {
-  if (slots.length !== 9) throw new Error(`A lineup needs 9 slots, got ${slots.length}`)
-
-  const orders = new Set(slots.map((s) => s.batting_order))
-  const positions = new Set(slots.map((s) => s.position))
-  const players = new Set(slots.map((s) => s.player_id))
-  if (orders.size !== 9) throw new Error('Batting order slots must be 1-9 with no duplicates')
-  if (positions.size !== 9) throw new Error('Each of the 9 fielding positions must be filled exactly once')
-  if (players.size !== 9) throw new Error('A player cannot occupy two lineup slots')
+  validateSlots(slots)
 
   if (atBatCount(gameId) > 0) {
     throw new Error('Cannot change the lineup once the game has started')
@@ -114,6 +118,51 @@ export function setLineup(gameId: number, teamId: number, slots: LineupInput[]):
   })
 }
 
+/** Nine slots, batting 1-9, each position once, nobody twice. Throws on the first problem. */
+export function validateSlots(slots: LineupInput[]): void {
+  if (slots.length !== 9) throw new Error(`A lineup needs 9 slots, got ${slots.length}`)
+
+  const orders = new Set(slots.map((s) => s.batting_order))
+  const positions = new Set(slots.map((s) => s.position))
+  const players = new Set(slots.map((s) => s.player_id))
+  const inRange = (n: number): boolean => Number.isInteger(n) && n >= 1 && n <= 9
+  if (orders.size !== 9 || !slots.every((s) => inRange(s.batting_order))) {
+    throw new Error('Batting order slots must be 1-9 with no duplicates')
+  }
+  if (positions.size !== 9 || !slots.every((s) => inRange(s.position))) {
+    throw new Error('Each of the 9 fielding positions must be filled exactly once')
+  }
+  if (players.size !== 9) throw new Error('A player cannot occupy two lineup slots')
+}
+
+/**
+ * The team's saved season lineup (see team_lineups), if it still fits the roster. A player who
+ * has left the club since it was saved makes it stale, and then there is nothing to use.
+ */
+export function savedLineup(seasonId: number, teamId: number): LineupInput[] | null {
+  const rows = getDb()
+    .prepare(
+      `SELECT player_id, batting_order, position FROM team_lineups
+       WHERE season_id = ? AND team_id = ? ORDER BY batting_order`
+    )
+    .all(seasonId, teamId) as LineupInput[]
+  if (rows.length !== 9) return null
+  const onRoster = new Set(getRoster(teamId).map((p) => p.id))
+  return rows.every((r) => onRoster.has(r.player_id)) ? rows : null
+}
+
+/**
+ * Make sure a team has a lineup for a game before it starts: the saved season lineup if the
+ * team has one, otherwise the automatic one. A lineup already set for the game is left alone.
+ */
+export function ensureLineup(gameId: number, teamId: number): void {
+  if (getLineup(gameId, teamId).length === 9) return
+  const game = requireGame(gameId)
+  const saved = savedLineup(game.season_id, teamId)
+  if (saved) setLineup(gameId, teamId, saved)
+  else autoLineup(gameId, teamId)
+}
+
 /**
  * A reasonable default lineup from the team's roster: the best fielder at each position,
  * then batting order by overall offensive rating. The user is expected to tweak it.
@@ -123,63 +172,15 @@ export function autoLineup(gameId: number, teamId: number): LineupSlot[] {
   if (roster.length < 9) {
     throw new Error(`Team needs at least 9 players to field a lineup, has ${roster.length}`)
   }
-
-  const remaining = [...roster]
-  const assigned: { player: Player; position: number }[] = []
-
-  // The pitcher is the best arm on the mound; everyone else is placed by glove.
-  const pitcherIdx = bestIndex(remaining, (p) => p.control * 2 + p.velocity * 2 + p.fielding)
-  assigned.push({ player: remaining.splice(pitcherIdx, 1)[0], position: 1 })
-
-  for (const position of [6, 4, 5, 3, 2, 8, 7, 9]) {
-    const idx = bestIndex(remaining, (p) => positionFit(p, position))
-    assigned.push({ player: remaining.splice(idx, 1)[0], position })
-  }
-
-  const order = [...assigned].sort((a, b) => offense(b.player) - offense(a.player))
-
   return setLineup(
     gameId,
     teamId,
-    order.map((a, i) => ({
+    buildLineup(roster).map((a) => ({
       player_id: a.player.id,
-      batting_order: i + 1,
+      batting_order: a.batting_order,
       position: a.position
     }))
   )
-}
-
-function offense(p: Ratings): number {
-  return p.contact * 2 + p.power * 1.5 + p.eye * 1.5 + p.speed
-}
-
-/** How well a player suits a position: the middle infield and center field need range,
- *  the corners need an arm, the catcher needs both. */
-function positionFit(p: Ratings, position: number): number {
-  switch (position) {
-    case 2:
-      return p.fielding * 2 + p.arm * 1.5
-    case 4:
-    case 6:
-      return p.fielding * 2 + p.speed
-    case 5:
-      return p.fielding + p.arm * 1.5
-    case 8:
-      return p.fielding + p.speed * 1.5
-    case 7:
-    case 9:
-      return p.fielding + p.arm
-    default:
-      return p.fielding
-  }
-}
-
-function bestIndex<T>(items: T[], score: (item: T) => number): number {
-  let best = 0
-  for (let i = 1; i < items.length; i++) {
-    if (score(items[i]) > score(items[best])) best = i
-  }
-  return best
 }
 
 // ---------------------------------------------------------------------------
@@ -329,9 +330,15 @@ function syncGame(gameId: number): GameWithTeams {
     )
     .run(state.awayScore, state.homeScore, inningsPlayed, status, status, gameId)
 
-  // A playoff game going final may decide a series and create the next round.
+  // Going final hands out player development; leaving final (an undo, a reset) takes it back.
+  if (status === 'final' && !wasFinal) applyDevelopment(gameId, atBats)
+  if (status !== 'final' && wasFinal) revertDevelopment(gameId)
+
+  // A playoff game going final may decide a series and create the next round; the game that
+  // decides the championship brings on the All-Star Game.
   if (status === 'final' && !wasFinal && game.round_type !== 'regular') {
     advancePlayoffs(game.season_id)
+    maybePlayAllStarGame(game.season_id)
   }
 
   return requireGame(gameId)
@@ -342,6 +349,7 @@ export function recordAtBat(gameId: number, pa: PlateAppearance): GameWithTeams 
   return tx(() => {
     const game = requireGame(gameId)
     if (game.status === 'final') throw new Error('Cannot score a game that is already final')
+    prepareGame(gameId)
     insertPA(gameId, atBatCount(gameId) + 1, pa)
     return syncGame(gameId)
   })
@@ -371,9 +379,14 @@ export function resetGame(gameId: number): GameWithTeams {
 // Simulation
 // ---------------------------------------------------------------------------
 
-/** Build the engine's view of a game: both lineups, with each player's ratings attached. */
-function simContext(gameId: number, seed: number): SimContext {
+/**
+ * Build the engine's view of a game: both lineups, with each player's ratings attached — as
+ * they stand today, with any buffs and debuffs they carried into the game on top.
+ */
+function simContext(gameId: number, seed?: number | null): SimContext {
   const game = requireGame(gameId)
+  prepareGame(gameId)
+  const effects = effectKeys(gameId)
   const build = (teamId: number): SimLineup => {
     const slots = getDb()
       .prepare(
@@ -400,21 +413,25 @@ function simContext(gameId: number, seed: number): SimContext {
         player_id: s.player_id,
         order_slot: s.batting_order,
         position: s.position,
-        ratings: {
-          contact: s.contact,
-          power: s.power,
-          eye: s.eye,
-          speed: s.speed,
-          fielding: s.fielding,
-          arm: s.arm,
-          control: s.control,
-          velocity: s.velocity
-        }
+        ratings: applyEffects(
+          {
+            contact: s.contact,
+            power: s.power,
+            eye: s.eye,
+            speed: s.speed,
+            fielding: s.fielding,
+            arm: s.arm,
+            control: s.control,
+            velocity: s.velocity
+          },
+          effects.get(s.player_id) ?? []
+        )
       }))
     }
   }
 
-  return { away: build(game.away_team_id), home: build(game.home_team_id), rng: seeded(seed) }
+  // No seed (or a null one, as a phone's request can send) means a fresh roll of the dice.
+  return { away: build(game.away_team_id), home: build(game.home_team_id), rng: seeded(seed ?? randomSeed()) }
 }
 
 function persistPAs(gameId: number, pas: PlateAppearance[]): void {
@@ -426,7 +443,7 @@ function persistPAs(gameId: number, pas: PlateAppearance[]): void {
  * Simulate the rest of the game and persist every plate appearance, leaving the game final.
  * Works on a game already in progress too — it picks up from the current state.
  */
-export function simulateGame(gameId: number, seed: number = randomSeed()): GameWithTeams {
+export function simulateGame(gameId: number, seed?: number | null): GameWithTeams {
   return tx(() => {
     const game = requireGame(gameId)
     if (game.status === 'final') throw new Error('Game is already final')
@@ -438,8 +455,26 @@ export function simulateGame(gameId: number, seed: number = randomSeed()): GameW
   })
 }
 
+/**
+ * Simulate and persist a single plate appearance. Autoplay calls this once per batter and
+ * animates the result, so every play it shows is already saved — pausing or leaving mid-game
+ * loses nothing.
+ */
+export function simulateNextPA(gameId: number, seed?: number | null): SimStep {
+  return tx(() => {
+    const game = requireGame(gameId)
+    if (game.status === 'final') throw new Error('Game is already final')
+
+    const ctx = simContext(gameId, seed)
+    const before = gameState(gameId)
+    const { state: after, pa } = simulatePA(before, rulesFor(game.round_type), ctx)
+    persistPAs(gameId, [pa])
+    return { pa, before, after, game: syncGame(gameId) }
+  })
+}
+
 /** Simulate just the current half-inning — the "sim to next break" button. */
-export function simulateHalf(gameId: number, seed: number = randomSeed()): GameWithTeams {
+export function simulateHalf(gameId: number, seed?: number | null): GameWithTeams {
   return tx(() => {
     const game = requireGame(gameId)
     if (game.status === 'final') throw new Error('Game is already final')
@@ -479,10 +514,44 @@ export function simulateRemaining(seasonId: number): number {
     if (gameId === undefined) break
 
     const game = requireGame(gameId)
-    if (getLineup(gameId, game.away_team_id).length < 9) autoLineup(gameId, game.away_team_id)
-    if (getLineup(gameId, game.home_team_id).length < 9) autoLineup(gameId, game.home_team_id)
+    ensureLineup(gameId, game.away_team_id)
+    ensureLineup(gameId, game.home_team_id)
     simulateGame(gameId)
     played++
+  }
+  return played
+}
+
+/**
+ * Simulate the unplayed games of one round. Regular-season rounds span both leagues — they share
+ * round numbers — so a round is the whole slate. Games involving `skipTeam` are left for the
+ * user to play. Playoff "rounds" (100, 200) create their later games lazily, so like
+ * simulateRemaining this asks for the next pending game each time instead of taking a snapshot.
+ * Returns the ids of the games it played.
+ */
+export function simulateRound(seasonId: number, roundNo: number, skipTeam?: number): number[] {
+  const skip = skipTeam ?? -1
+  const nextPending = (): number | undefined =>
+    (
+      getDb()
+        .prepare(
+          `SELECT id FROM games
+           WHERE season_id = ? AND round_no = ? AND status != 'final'
+             AND away_team_id != ? AND home_team_id != ?
+           ORDER BY id LIMIT 1`
+        )
+        .get(seasonId, roundNo, skip, skip) as { id: number } | undefined
+    )?.id
+
+  const played: number[] = []
+  for (let guard = 0; guard < 100; guard++) {
+    const gameId = nextPending()
+    if (gameId === undefined) break
+    const game = requireGame(gameId)
+    ensureLineup(gameId, game.away_team_id)
+    ensureLineup(gameId, game.home_team_id)
+    simulateGame(gameId)
+    played.push(gameId)
   }
   return played
 }
@@ -563,12 +632,20 @@ export function boxScore(gameId: number): BoxScore {
 
 /** Every play in the game, newest first — the play-by-play feed. */
 export function playByPlay(gameId: number): PlayByPlayEntry[] {
-  const names = new Map(
-    (getDb().prepare('SELECT id, name FROM players').all() as { id: number; name: string }[]).map(
-      (p) => [p.id, p.name]
-    )
+  const players = new Map(
+    (
+      getDb().prepare('SELECT id, name, sprite FROM players').all() as {
+        id: number
+        name: string
+        sprite: string | null
+      }[]
+    ).map((p) => [p.id, p])
   )
   return listAtBats(gameId)
-    .map((ab) => ({ ...ab, batter_name: names.get(ab.batter_id) ?? `#${ab.batter_id}` }))
+    .map((ab) => ({
+      ...ab,
+      batter_name: players.get(ab.batter_id)?.name ?? `#${ab.batter_id}`,
+      batter_sprite: players.get(ab.batter_id)?.sprite ?? null
+    }))
     .reverse()
 }

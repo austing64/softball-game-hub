@@ -12,14 +12,20 @@ CREATE TABLE IF NOT EXISTS players (
   fielding   INTEGER NOT NULL DEFAULT 8,
   arm        INTEGER NOT NULL DEFAULT 8,
   control    INTEGER NOT NULL DEFAULT 8,
-  velocity   INTEGER NOT NULL DEFAULT 8
+  velocity   INTEGER NOT NULL DEFAULT 8,
+  sprite     TEXT, -- trainer sprite key; older databases gain this column in db.ts
+  league     TEXT, -- major | minor talent pool from the pre-season sort; NULL = not sorted yet
+  potential_star INTEGER NOT NULL DEFAULT 0 -- named on promotion; develops at double speed
 );
 
 CREATE TABLE IF NOT EXISTS teams (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   name       TEXT NOT NULL,
   color      TEXT NOT NULL DEFAULT '#3b82f6',
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  element    TEXT NOT NULL DEFAULT 'normal', -- Pokémon type; older databases gain these in db.ts
+  pokemon    TEXT,                           -- Showdown sprite id of the team's Pokémon
+  league     TEXT NOT NULL DEFAULT 'major'   -- major | minor: where the team plays next
 );
 
 CREATE TABLE IF NOT EXISTS team_players (
@@ -32,12 +38,81 @@ CREATE TABLE IF NOT EXISTS seasons (
   id         INTEGER PRIMARY KEY AUTOINCREMENT,
   name       TEXT NOT NULL,
   status     TEXT NOT NULL DEFAULT 'setup',
-  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  my_team_id INTEGER REFERENCES teams(id) ON DELETE SET NULL -- the club run from the My Team hub
+);
+
+-- The My Team hub's saved lineup: the batting order and positions the user set for their club this
+-- season. Each of its games starts from it, so the lineup is picked once rather than every game.
+CREATE TABLE IF NOT EXISTS team_lineups (
+  season_id     INTEGER NOT NULL REFERENCES seasons(id) ON DELETE CASCADE,
+  team_id       INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  player_id     INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+  batting_order INTEGER NOT NULL,  -- 1-9
+  position      INTEGER NOT NULL,  -- 1-9
+  PRIMARY KEY (season_id, team_id, batting_order)
 );
 
 CREATE TABLE IF NOT EXISTS season_teams (
   season_id INTEGER NOT NULL REFERENCES seasons(id) ON DELETE CASCADE,
   team_id   INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  league    TEXT NOT NULL DEFAULT 'major', -- the league the team played this season in
+  PRIMARY KEY (season_id, team_id)
+);
+
+-- --------------------------------------------------------------------------
+-- The All-Star Game: a post-season exhibition, played once the championship is decided, between
+-- two squads of the season's best performers and most improved players, picked by their captains.
+-- Each squad flies a Pokémon drawn at random for the occasion. It is simulated whole and kept
+-- here rather than in games, so it never touches standings, stats or player development.
+-- --------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS allstar_games (
+  season_id     INTEGER PRIMARY KEY REFERENCES seasons(id) ON DELETE CASCADE,
+  away_name     TEXT NOT NULL,
+  home_name     TEXT NOT NULL,
+  away_score    INTEGER NOT NULL,
+  home_score    INTEGER NOT NULL,
+  innings       INTEGER NOT NULL,
+  linescore     TEXT NOT NULL,      -- JSON { away: number[], home: number[] }
+  highlights    TEXT NOT NULL,      -- JSON string[]
+  mvp_player_id INTEGER REFERENCES players(id) ON DELETE SET NULL,
+  away_pokemon  TEXT NOT NULL,
+  away_element  TEXT NOT NULL,
+  home_pokemon  TEXT NOT NULL,
+  home_element  TEXT NOT NULL,
+  played_at     TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS allstar_players (
+  season_id     INTEGER NOT NULL REFERENCES seasons(id) ON DELETE CASCADE,
+  player_id     INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+  team_id       INTEGER REFERENCES teams(id) ON DELETE SET NULL, -- the club they played the season for
+  squad         TEXT NOT NULL,      -- away | home
+  captain       INTEGER NOT NULL DEFAULT 0,
+  batting_order INTEGER NOT NULL,
+  position      INTEGER NOT NULL,
+  selection     TEXT NOT NULL DEFAULT 'performance', -- performance | improved: why they were picked
+  value         REAL NOT NULL,      -- regular-season runs worth
+  improvement   REAL NOT NULL DEFAULT 0, -- overall rating gained over the season
+  ab INTEGER NOT NULL DEFAULT 0, h INTEGER NOT NULL DEFAULT 0, hr INTEGER NOT NULL DEFAULT 0,
+  rbi INTEGER NOT NULL DEFAULT 0, bb INTEGER NOT NULL DEFAULT 0, k INTEGER NOT NULL DEFAULT 0,
+  r INTEGER NOT NULL DEFAULT 0, tb INTEGER NOT NULL DEFAULT 0,
+  outs INTEGER NOT NULL DEFAULT 0, runs_allowed INTEGER NOT NULL DEFAULT 0,
+  hits_allowed INTEGER NOT NULL DEFAULT 0, pitch_k INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (season_id, player_id)
+);
+
+-- Potential stars: when a team is promoted, its top performer gets a 70% shot at the title.
+-- One row per promoted team, whatever happened: awarded, missed (the roll failed), blocked (the
+-- roster already had a star or potential star), or none (nobody on the roster played).
+CREATE TABLE IF NOT EXISTS potential_awards (
+  season_id  INTEGER NOT NULL REFERENCES seasons(id) ON DELETE CASCADE,
+  team_id    INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  player_id  INTEGER REFERENCES players(id) ON DELETE SET NULL,
+  outcome    TEXT NOT NULL,
+  blocked_by INTEGER REFERENCES players(id) ON DELETE SET NULL,
+  value      REAL,
   PRIMARY KEY (season_id, team_id)
 );
 
@@ -54,10 +129,36 @@ CREATE TABLE IF NOT EXISTS games (
   away_score     INTEGER NOT NULL DEFAULT 0,
   home_score     INTEGER NOT NULL DEFAULT 0,
   innings_played INTEGER NOT NULL DEFAULT 0,
-  played_at      TEXT
+  played_at      TEXT,
+  effects_rolled INTEGER NOT NULL DEFAULT 0          -- buffs/debuffs rolled for this game yet?
 );
 
 CREATE INDEX IF NOT EXISTS idx_games_season ON games(season_id);
+
+-- Buffs and debuffs (engine/effects.ts). A condition is picked up before a game and carried
+-- for `duration` of the player's team's games, or the rest of the season when that is NULL.
+CREATE TABLE IF NOT EXISTS player_effects (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  season_id       INTEGER NOT NULL REFERENCES seasons(id) ON DELETE CASCADE,
+  player_id       INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+  effect          TEXT NOT NULL,
+  duration        INTEGER,
+  games_used      INTEGER NOT NULL DEFAULT 0,
+  started_game_id INTEGER REFERENCES games(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_player_effects_player ON player_effects(player_id, season_id);
+
+-- Which conditions each player carried into each game, so a finished game always shows what
+-- shaped it.
+CREATE TABLE IF NOT EXISTS game_effects (
+  game_id   INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+  effect_id INTEGER NOT NULL REFERENCES player_effects(id) ON DELETE CASCADE,
+  player_id INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+  team_id   INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  game_no   INTEGER NOT NULL,
+  PRIMARY KEY (game_id, effect_id)
+);
 
 CREATE TABLE IF NOT EXISTS game_lineups (
   game_id       INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
@@ -143,6 +244,33 @@ CREATE TABLE IF NOT EXISTS roster_moves (
 CREATE INDEX IF NOT EXISTS idx_moves_season ON roster_moves(season_id, id);
 CREATE INDEX IF NOT EXISTS idx_moves_player ON roster_moves(player_id);
 
+-- Promotion and relegation: which teams changed leagues when a season's offseason opened.
+CREATE TABLE IF NOT EXISTS league_moves (
+  season_id   INTEGER NOT NULL REFERENCES seasons(id) ON DELETE CASCADE,
+  team_id     INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
+  from_league TEXT NOT NULL,
+  to_league   TEXT NOT NULL,
+  PRIMARY KEY (season_id, team_id)
+);
+
+-- --------------------------------------------------------------------------
+-- Player development: every rating nudge a finalized game handed out. Ratings themselves live
+-- on the player row; this ledger exists so that un-finalizing a game (undo, reset) can take
+-- back exactly what that game gave, and so the game page can show who grew. See
+-- engine/development.ts for the rules.
+-- --------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS rating_changes (
+  id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  game_id    INTEGER NOT NULL REFERENCES games(id) ON DELETE CASCADE,
+  player_id  INTEGER NOT NULL REFERENCES players(id) ON DELETE CASCADE,
+  attribute  TEXT NOT NULL,
+  delta      INTEGER NOT NULL,
+  reason     TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_rating_changes_game ON rating_changes(game_id);
+
 -- --------------------------------------------------------------------------
 -- Stats are DERIVED, never stored. Every view below reads only from at-bats
 -- belonging to games with status='final', which is what makes "finalizing a game
@@ -176,6 +304,7 @@ CREATE VIEW IF NOT EXISTS v_batting AS
 SELECT
   ab.batter_id                       AS player_id,
   ab.season_id                       AS season_id,
+  ab.round_type                      AS round_type,
   COUNT(DISTINCT ab.game_id)         AS g,
   COUNT(*)                           AS pa,
   SUM(ab.is_ab)                      AS ab,
@@ -190,24 +319,26 @@ SELECT
   SUM(ab.is_sf)                      AS sf,
   SUM(ab.is_1b + 2*ab.is_2b + 3*ab.is_3b + 4*ab.is_hr) AS tb
 FROM v_final_ab ab
-GROUP BY ab.batter_id, ab.season_id;
+GROUP BY ab.batter_id, ab.season_id, ab.round_type;
 
 -- Runs scored, which belong to the runner who crossed the plate, not the batter.
 CREATE VIEW IF NOT EXISTS v_runs AS
 SELECT
   re.runner_id      AS player_id,
   ab.season_id      AS season_id,
+  ab.round_type     AS round_type,
   COUNT(*)          AS r
 FROM runner_events re
 JOIN v_final_ab ab ON ab.id = re.at_bat_id
 WHERE re.scored = 1
-GROUP BY re.runner_id, ab.season_id;
+GROUP BY re.runner_id, ab.season_id, ab.round_type;
 
 -- Pitching: outs and runs are charged to whoever was on the mound for the at-bat.
 CREATE VIEW IF NOT EXISTS v_pitching AS
 SELECT
   ab.pitcher_id              AS player_id,
   ab.season_id               AS season_id,
+  ab.round_type              AS round_type,
   COUNT(DISTINCT ab.game_id) AS g,
   SUM(ab.outs_recorded)      AS outs,
   SUM(ab.runs_scored)        AS r,
@@ -217,7 +348,7 @@ SELECT
   SUM(ab.is_hr)              AS hr
 FROM v_final_ab ab
 WHERE ab.pitcher_id IS NOT NULL
-GROUP BY ab.pitcher_id, ab.season_id;
+GROUP BY ab.pitcher_id, ab.season_id, ab.round_type;
 
 -- Fielding: every fielded play in a finalized game, paired with the defensive lineup
 -- that was on the field for it. Parsing the notation ("6-3" = assist to short, putout to
@@ -226,6 +357,7 @@ CREATE VIEW IF NOT EXISTS v_fielding_plays AS
 SELECT
   ab.game_id,
   ab.season_id,
+  ab.round_type,
   ab.outcome,
   ab.fielders,
   CASE WHEN ab.batting_team_id = ab.home_team_id

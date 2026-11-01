@@ -36,6 +36,27 @@ export function averageRating(r: Ratings): number {
   return keys.reduce((sum, k) => sum + r[k], 0) / keys.length
 }
 
+/**
+ * The overall rating at which a player is an all-star. Like the archetype, this is read off
+ * the ratings rather than stored, so a player who develops into a star becomes one — and the
+ * star rules in development.ts start applying to them — without anyone flagging them.
+ * Tuned so the stock trainer roster has exactly its 22 seeded stars (~4%): the best non-star
+ * trainer starts at 11.0, so nobody else qualifies until they develop into it.
+ */
+export const STAR_OVERALL = 11.5
+
+export function isStar(r: Ratings): boolean {
+  return averageRating(r) >= STAR_OVERALL
+}
+
+/**
+ * A potential star: named on promotion (services/leagues.ts), and developing at double speed
+ * until they become a real star. Once they reach the star line, the star rules take over.
+ */
+export function isPotentialStar(p: Ratings & { potential_star?: number | boolean | null }): boolean {
+  return Boolean(p.potential_star) && !isStar(p)
+}
+
 export function averageRatings(): Ratings {
   return {
     contact: RATING_AVG,
@@ -73,6 +94,17 @@ export const LEAGUE_BASE: Record<OutcomeKind, number> = {
 
 /** Odds a runner takes an extra base, before Speed and Arm are applied. */
 export const BASE_EXTRA_BASE_CHANCE = 0.28
+
+/** Odds a runner who isn't forced moves up on a ground-ball out, before Speed and Arm. A runner
+ *  on second goes far more readily on a ball to the right side than one hit in front of them. */
+export const BASE_GROUNDOUT_ADVANCE_CHANCE = 0.45
+
+/** Odds a runner on third tags and scores on a fly ball to the outfield, before Speed and Arm.
+ *  A runner on second tags for third far less often. */
+export const BASE_TAG_UP_CHANCE = 0.55
+
+/** Odds a ground ball with a runner on first turns into two, before Fielding and Speed. */
+export const BASE_DOUBLE_PLAY_CHANCE = 0.4
 
 /** Odds a ball hit at a fielder is misplayed, before their Fielding is applied. */
 export const BASE_ERROR_CHANCE = 0.03
@@ -134,7 +166,7 @@ export const ATTRIBUTES: AttributeInfo[] = [
     label: 'Speed',
     short: 'Legs out hits and takes extra bases',
     detail:
-      'How fast they move once the ball is in play. Speed makes them more likely to beat out an infield single, stretch a hit into a triple, and — as a baserunner — take the extra base on a hit ahead of them. It is checked against the throwing Arm of whichever fielder handles the ball.',
+      'How fast they move once the ball is in play. Speed makes them more likely to beat out an infield single, stretch a hit into a triple, and — as a baserunner — take the extra base on a hit ahead of them, move up on a groundout, or tag up and score on a fly ball. It is checked against the throwing Arm of whichever fielder handles the ball.',
     group: 'Baserunning'
   },
   {
@@ -150,7 +182,7 @@ export const ATTRIBUTES: AttributeInfo[] = [
     label: 'Arm',
     short: 'Suppresses baserunners',
     detail:
-      'Throwing strength. When the ball is hit to this fielder, a high Arm makes runners much less likely to take an extra base — they hold at second instead of scoring. A low Arm lets the other team run freely on them.',
+      'Throwing strength. When the ball is hit to this fielder, a high Arm makes runners much less likely to take an extra base or tag up — they hold at second instead of scoring, or stay at third on a fly ball. A low Arm lets the other team run freely on them.',
     group: 'Fielding'
   },
   {

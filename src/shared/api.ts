@@ -1,24 +1,45 @@
 import type {
+  ActiveEffect,
+  AllStarGame,
   AtBatFull,
   BattingStats,
   BoxScore,
   BracketEntry,
   FieldingStats,
+  GameEffect,
   GameState,
   GameWithTeams,
   LineupInput,
+  League,
   LineupSlot,
+  MyTeamHub,
+  RoundResult,
   NewPlayer,
   OffseasonState,
   PitchingStats,
   Placement,
   PlayByPlayEntry,
+  NewRegion,
   Player,
+  PlayerStatLines,
+  PlayerStory,
+  PoolSummary,
+  PromotionPlan,
+  RatingChange,
+  Region,
+  RegionCreated,
+  RegionSummary,
+  RosterFillResult,
   RosterMove,
   Season,
+  SeasonAward,
+  SimStep,
+  StatPhase,
   Team,
+  TeamElement,
   TeamRecord,
-  TeamStanding
+  TeamStanding,
+  TeamStory
 } from './types'
 import type { ArchetypeKey } from './engine/generate'
 import type { SimPA } from './engine/simulate'
@@ -35,9 +56,26 @@ export type Invoke = <T>(channel: string, ...args: unknown[]) => Promise<T>
 export function createApi(invoke: Invoke) {
   return {
     app: {
-      dbPath: () => invoke<string>('app:dbPath'),
+      dbPath: () => invoke<string | null>('app:dbPath'),
       /** The address to type into a phone on the same Wi-Fi, or null if the server is off. */
       phoneUrl: () => invoke<string | null>('app:phoneUrl')
+    },
+
+    /** Buffs and debuffs: what players carried into a game, and what they carry now. */
+    effects: {
+      game: (gameId: number) => invoke<GameEffect[]>('effects:game', gameId),
+      active: (playerId?: number) => invoke<ActiveEffect[]>('effects:active', playerId)
+    },
+
+    /** Each region is a league universe of its own; everything else reads the open one. */
+    regions: {
+      list: () => invoke<RegionSummary[]>('regions:list'),
+      current: () => invoke<Region | null>('regions:current'),
+      suggestName: () => invoke<string>('regions:suggestName'),
+      create: (input: NewRegion) => invoke<RegionCreated>('regions:create', input),
+      open: (id: string) => invoke<Region>('regions:open', id),
+      rename: (id: string, name: string) => invoke<Region>('regions:rename', id, name),
+      delete: (id: string) => invoke<void>('regions:delete', id)
     },
 
     players: {
@@ -51,20 +89,46 @@ export function createApi(invoke: Invoke) {
         minQuality: number
         maxQuality: number
         archetype: ArchetypeKey | null
-      }) => invoke<Player[]>('players:generate', opts)
+      }) => invoke<Player[]>('players:generate', opts),
+      /** Add every stock trainer not already in the league. See engine/trainers.ts. */
+      seedTrainers: () => invoke<{ added: number; total: number }>('players:seedTrainers'),
+      ratingChanges: (playerId: number) => invoke<RatingChange[]>('players:ratingChanges', playerId)
     },
 
     teams: {
       list: () => invoke<Team[]>('teams:list'),
       get: (id: number) => invoke<Team | undefined>('teams:get', id),
-      create: (name: string, color: string) => invoke<Team>('teams:create', name, color),
-      update: (id: number, name: string, color: string) =>
-        invoke<Team>('teams:update', id, name, color),
+      create: (
+        name: string,
+        color: string,
+        element?: TeamElement,
+        pokemon?: string | null,
+        league?: League
+      ) => invoke<Team>('teams:create', name, color, element, pokemon, league),
+      update: (id: number, name: string, color: string, element?: TeamElement, pokemon?: string | null) =>
+        invoke<Team>('teams:update', id, name, color, element, pokemon),
       remove: (id: number) => invoke<void>('teams:delete', id),
       roster: (teamId: number) => invoke<Player[]>('teams:roster', teamId),
       setRoster: (teamId: number, playerIds: number[]) =>
         invoke<Player[]>('teams:setRoster', teamId, playerIds),
-      playerTeamMap: () => invoke<Record<number, number>>('teams:playerTeamMap')
+      playerTeamMap: () => invoke<Record<number, number>>('teams:playerTeamMap'),
+      /** The ticked players plus free agents at random up to a full roster. Not saved. */
+      suggestRoster: (teamId: number, keepIds: number[]) => invoke<number[]>('teams:suggestRoster', teamId, keepIds),
+      /** Top up every short roster from the free agents, and save. */
+      autoCompleteRosters: () => invoke<RosterFillResult>('teams:autoCompleteRosters'),
+      /** Move a team to the other league, from next season on. */
+      setLeague: (teamId: number, league: League) => invoke<Team>('teams:setLeague', teamId, league),
+      /** Stronger half of the teams to the majors, the rest to the minors. */
+      autoSplitLeagues: () => invoke<Team[]>('teams:autoSplitLeagues')
+    },
+
+    leagues: {
+      /** Where the major/minor cutoff line sits and how the player base is graded around it. */
+      pools: () => invoke<PoolSummary>('leagues:pools'),
+      /** Re-grade every player into the major or minor pool, with fresh scouting noise. */
+      sortPlayers: () => invoke<PoolSummary>('leagues:sortPlayers'),
+      /** Promotion and relegation for a two-league season; null for a one-league season. */
+      promotion: (seasonId: number) => invoke<PromotionPlan | null>('leagues:promotion', seasonId)
     },
 
     seasons: {
@@ -80,7 +144,26 @@ export function createApi(invoke: Invoke) {
       regularSeasonComplete: (seasonId: number) =>
         invoke<boolean>('seasons:regularSeasonComplete', seasonId),
       startPlayoffs: (seasonId: number) => invoke<GameWithTeams[]>('seasons:startPlayoffs', seasonId),
-      bracket: (seasonId: number) => invoke<BracketEntry[]>('seasons:bracket', seasonId)
+      bracket: (seasonId: number) => invoke<BracketEntry[]>('seasons:bracket', seasonId),
+      /** Pick the club to run from the My Team hub; null to stop managing one. */
+      setMyTeam: (seasonId: number, teamId: number | null) =>
+        invoke<Season>('seasons:setMyTeam', seasonId, teamId)
+    },
+
+    myTeam: {
+      hub: (seasonId: number) => invoke<MyTeamHub>('myTeam:hub', seasonId),
+      lineup: (seasonId: number) => invoke<LineupInput[] | null>('myTeam:lineup', seasonId),
+      setLineup: (seasonId: number, slots: LineupInput[]) =>
+        invoke<LineupInput[]>('myTeam:setLineup', seasonId, slots),
+      resetLineup: (seasonId: number) => invoke<void>('myTeam:resetLineup', seasonId),
+      /** Set both lineups so the game opens ready to play. */
+      prepareGame: (gameId: number) => invoke<GameWithTeams>('myTeam:prepareGame', gameId),
+      /**
+       * Finish the current round: the team's own game (simulated, or already played by hand as
+       * playedGameId), then everyone else's. Returns the tables before and after.
+       */
+      playRound: (seasonId: number, simulateMine: boolean, playedGameId?: number) =>
+        invoke<RoundResult>('myTeam:playRound', seasonId, simulateMine, playedGameId)
     },
 
     games: {
@@ -98,9 +181,13 @@ export function createApi(invoke: Invoke) {
       reset: (gameId: number) => invoke<GameWithTeams>('games:reset', gameId),
       sim: (gameId: number, seed?: number) => invoke<GameWithTeams>('games:sim', gameId, seed),
       simHalf: (gameId: number, seed?: number) => invoke<GameWithTeams>('games:simHalf', gameId, seed),
+      /** Simulate and save one plate appearance — the autoplay broadcast's step. */
+      simPA: (gameId: number, seed?: number) => invoke<SimStep>('games:simPA', gameId, seed),
       simRemaining: (seasonId: number) => invoke<number>('games:simRemaining', seasonId),
       box: (gameId: number) => invoke<BoxScore>('games:box', gameId),
-      playByPlay: (gameId: number) => invoke<PlayByPlayEntry[]>('games:playByPlay', gameId)
+      playByPlay: (gameId: number) => invoke<PlayByPlayEntry[]>('games:playByPlay', gameId),
+      /** Who developed, and why, when this game went final. */
+      ratingChanges: (gameId: number) => invoke<RatingChange[]>('games:ratingChanges', gameId)
     },
 
     offseason: {
@@ -120,10 +207,34 @@ export function createApi(invoke: Invoke) {
     },
 
     stats: {
-      batting: (seasonId: number | null) => invoke<BattingStats[]>('stats:batting', seasonId),
-      pitching: (seasonId: number | null) => invoke<PitchingStats[]>('stats:pitching', seasonId),
-      fielding: (seasonId: number | null) => invoke<FieldingStats[]>('stats:fielding', seasonId),
-      teamRecords: () => invoke<TeamRecord[]>('stats:teamRecords')
+      batting: (seasonId: number | null, phase: StatPhase = 'all') =>
+        invoke<BattingStats[]>('stats:batting', seasonId, phase),
+      pitching: (seasonId: number | null, phase: StatPhase = 'all') =>
+        invoke<PitchingStats[]>('stats:pitching', seasonId, phase),
+      fielding: (seasonId: number | null, phase: StatPhase = 'all') =>
+        invoke<FieldingStats[]>('stats:fielding', seasonId, phase),
+      teamRecords: () => invoke<TeamRecord[]>('stats:teamRecords'),
+      /** One player's lines for a season, or career when seasonId is null. */
+      player: (playerId: number, seasonId: number | null) =>
+        invoke<PlayerStatLines>('stats:player', playerId, seasonId)
+    },
+
+    history: {
+      /** A player's whole career, told in order: games, seasons, moves and honours. */
+      story: (playerId: number) => invoke<PlayerStory | null>('players:story', playerId),
+      /** A club's whole history in the open region: every season, every turn, every star. */
+      teamStory: (teamId: number) => invoke<TeamStory | null>('teams:story', teamId)
+    },
+
+    awards: {
+      /** A completed season's awards; empty until the season is complete. */
+      season: (seasonId: number) => invoke<SeasonAward[]>('awards:season', seasonId),
+      /** Every completed season's awards, newest season first. */
+      all: () => invoke<SeasonAward[]>('awards:all')
+    },
+
+    allstar: {
+      game: (seasonId: number) => invoke<AllStarGame | null>('allstar:game', seasonId)
     }
   }
 }
@@ -136,10 +247,15 @@ export type Api = ReturnType<typeof createApi>
  */
 export function httpInvoke(baseUrl = ''): Invoke {
   return async <T,>(channel: string, ...args: unknown[]): Promise<T> => {
+    // JSON turns an undefined argument into null, and a null skips the handler's default —
+    // a left-out seed would arrive as seed 0 and roll the same dice every time. So drop the
+    // trailing left-out arguments rather than send them.
+    let n = args.length
+    while (n > 0 && args[n - 1] === undefined) n--
     const res = await fetch(`${baseUrl}/api/${channel}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ args })
+      body: JSON.stringify({ args: args.slice(0, n) })
     })
 
     const payload = (await res.json()) as { ok: boolean; data?: T; error?: string }

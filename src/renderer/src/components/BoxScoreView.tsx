@@ -1,6 +1,8 @@
 import type { BoxScore } from '@shared/types'
 import { POSITIONS } from '@shared/types'
-import { Card, Table, Td, TeamDot } from './ui'
+import { Card, Table, Td } from './ui'
+import PlayerLink from './PlayerLink'
+import TeamLogo, { gameTeam } from './TeamLogo'
 
 function positionCode(num: number): string {
   return POSITIONS.find((p) => p.num === num)?.code ?? String(num)
@@ -12,13 +14,12 @@ export function LineScore({ box }: { box: BoxScore }): JSX.Element {
 
   const row = (side: 'away' | 'home'): JSX.Element => {
     const name = side === 'away' ? box.game.away_team_name : box.game.home_team_name
-    const color = side === 'away' ? box.game.away_team_color : box.game.home_team_color
     const totals = box.totals[side]
     return (
       <tr>
         <td className="px-3 py-2">
           <span className="flex items-center gap-2 text-sm">
-            <TeamDot color={color} />
+            <TeamLogo team={gameTeam(box.game, side)} size={22} />
             {name}
           </span>
         </td>
@@ -65,12 +66,10 @@ export function LineScore({ box }: { box: BoxScore }): JSX.Element {
 
 function BattingTable({ box, side }: { box: BoxScore; side: 'away' | 'home' }): JSX.Element {
   const name = side === 'away' ? box.game.away_team_name : box.game.home_team_name
-  const color = side === 'away' ? box.game.away_team_color : box.game.home_team_color
-
   return (
     <Card>
       <div className="flex items-center gap-2 border-b border-field-700 px-3 py-2 text-sm font-medium">
-        <TeamDot color={color} />
+        <TeamLogo team={gameTeam(box.game, side)} size={22} />
         {name}
       </div>
       <Table head={['Batter', 'AB', 'R', 'H', 'RBI', 'BB', 'K']}>
@@ -78,7 +77,7 @@ function BattingTable({ box, side }: { box: BoxScore; side: 'away' | 'home' }): 
           <tr key={line.player_id}>
             <Td align="left">
               <span className="text-chalk/40">{line.order_slot}</span>{' '}
-              {line.player_name}{' '}
+              <PlayerLink id={line.player_id}>{line.player_name}</PlayerLink>{' '}
               <span className="text-xs text-chalk/30">{positionCode(line.position)}</span>
             </Td>
             <Td>{line.ab}</Td>
@@ -95,7 +94,9 @@ function BattingTable({ box, side }: { box: BoxScore; side: 'away' | 'home' }): 
         <Table head={['Pitcher', 'IP', 'H', 'R', 'BB', 'K', 'HR']}>
           {box.pitching[side].map((line) => (
             <tr key={line.player_id}>
-              <Td align="left">{line.player_name}</Td>
+              <Td align="left">
+                <PlayerLink id={line.player_id}>{line.player_name}</PlayerLink>
+              </Td>
               {/* Innings pitched in the traditional notation: 6.2 is six innings and two outs. */}
               <Td>{`${Math.floor(line.outs / 3)}.${line.outs % 3}`}</Td>
               <Td>{line.h}</Td>
